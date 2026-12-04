@@ -42,7 +42,13 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
 import com.swiftcut.editor.model.*
+import androidx.compose.animation.*
+import androidx.compose.animation.core.*
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import com.swiftcut.editor.ui.components.MultiTrackTimeline
+import com.swiftcut.editor.ui.components.bounceClick
+import com.swiftcut.editor.ui.screens.AnimatedSplashOverlay
+import com.swiftcut.editor.ui.screens.HomeScreen
 import com.swiftcut.editor.ui.components.PreviewCanvas
 import com.swiftcut.editor.ui.components.formatTimecode
 import com.swiftcut.editor.ui.theme.*
@@ -59,20 +65,83 @@ class MainActivity : ComponentActivity() {
         )
         setContent {
             SwiftCutTheme {
-                SwiftCutEditorScreen()
+                SwiftCutAppRoot()
             }
+        }
+    }
+}
+
+@Composable
+fun SwiftCutAppRoot(vm: EditorViewModel = viewModel()) {
+    val state by vm.uiState.collectAsState()
+    var showSplash by remember { mutableStateOf(true) }
+    var inEditor by remember { mutableStateOf(false) }
+    var openBatchOnEnter by remember { mutableStateOf(false) }
+
+    Box(modifier = Modifier.fillMaxSize().background(AmoledBlack)) {
+        AnimatedContent(
+            targetState = inEditor,
+            transitionSpec = {
+                if (targetState) {
+                    (slideInHorizontally(tween(320, easing = FastOutSlowInEasing)) { it / 3 } + fadeIn(tween(260))) togetherWith
+                        (slideOutHorizontally(tween(260)) { -it / 5 } + fadeOut(tween(200)))
+                } else {
+                    (slideInHorizontally(tween(300, easing = FastOutSlowInEasing)) { -it / 3 } + fadeIn(tween(240))) togetherWith
+                        (slideOutHorizontally(tween(240)) { it / 3 } + fadeOut(tween(180)))
+                }
+            },
+            label = "root_nav"
+        ) { editorOpen ->
+            if (!editorOpen) {
+                HomeScreen(
+                    state = state,
+                    onNewProject = {
+                        openBatchOnEnter = false
+                        inEditor = true
+                    },
+                    onFast10HrMode = {
+                        openBatchOnEnter = false
+                        inEditor = true
+                    },
+                    onOpenBatchMode = {
+                        openBatchOnEnter = true
+                        inEditor = true
+                    },
+                    onLoadTemplate = { tpl ->
+                        vm.applyTemplate(tpl)
+                        openBatchOnEnter = false
+                        inEditor = true
+                    },
+                    onDeleteTemplate = { vm.deleteTemplate(it) },
+                    onSetDefaultResolution = { res -> vm.updateExportSettings { it.copy(resolution = res) } },
+                    onSetDefaultContainer = { c -> vm.updateExportSettings { it.copy(container = c) } }
+                )
+            } else {
+                SwiftCutEditorScreen(
+                    vm = vm,
+                    initialOpenBatch = openBatchOnEnter,
+                    onBackHome = { inEditor = false }
+                )
+            }
+        }
+
+        AnimatedVisibility(
+            visible = showSplash,
+            exit = fadeOut(tween(380))
+        ) {
+            AnimatedSplashOverlay(onFinished = { showSplash = false })
         }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel()) {
+fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Boolean = false, onBackHome: () -> Unit = {}) {
     val state by vm.uiState.collectAsState()
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
 
-    var showBatchSheet by remember { mutableStateOf(false) }
+    var showBatchSheet by remember { mutableStateOf(initialOpenBatch) }
     var showTemplatesSheet by remember { mutableStateOf(false) }
     var showAudioStudioSheet by remember { mutableStateOf(false) }
     var showStickerSheet by remember { mutableStateOf(false) }
@@ -183,9 +252,14 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel()) {
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = AmoledBlack),
+                navigationIcon = {
+                    IconButton(onClick = onBackHome) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Home", tint = TextPrimary, modifier = Modifier.size(21.dp))
+                    }
+                },
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("SwiftCut", fontWeight = FontWeight.Bold, color = TextPrimary, fontSize = 17.sp)
+                        Text("SwiftCut", fontWeight = FontWeight.ExtraBold, color = TextPrimary, fontSize = 17.sp)
                         Spacer(Modifier.width(6.dp))
                         Text(
                             state.exportSettings.aspectRatio.label,
@@ -210,15 +284,22 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel()) {
                     IconButton(onClick = { showBatchSheet = true }) {
                         Icon(Icons.Default.QueueMusic, contentDescription = "Batch Queue", tint = if (state.batchQueue.isNotEmpty()) TrackAudioAmber else TextPrimary, modifier = Modifier.size(21.dp))
                     }
-                    Button(
-                        onClick = { showExportSheet = true },
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.Black),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                        modifier = Modifier.padding(end = 8.dp)
+                    Box(
+                        modifier = Modifier
+                            .padding(end = 10.dp)
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(Brush.horizontalGradient(listOf(AccentCyan, Color(0xFF38BDF8))))
+                            .bounceClick(0.92f) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                showExportSheet = true
+                            }
+                            .padding(horizontal = 14.dp, vertical = 7.dp)
                     ) {
-                        Icon(Icons.Default.Bolt, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(3.dp))
-                        Text("Export", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.Bolt, contentDescription = null, tint = Color.Black, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text("Export", color = Color.Black, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
+                        }
                     }
                 }
             )
@@ -284,9 +365,16 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel()) {
                     }
                 }
                 Text(
-                    text = if (state.needsAudioProcessing) "Audio Mix + Fast Copy" else "Instant Stream-Copy",
+                    text = if (state.needsAudioProcessing) "Mix + Copy" else "Fast Copy",
                     color = AccentCyan,
-                    fontSize = 11.sp
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(AccentCyan.copy(alpha = 0.12f))
+                        .border(1.dp, AccentCyan.copy(alpha = 0.3f), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
                 )
             }
 
@@ -723,12 +811,15 @@ private fun DockButton(icon: ImageVector, label: String, onClick: () -> Unit) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .widthIn(min = 64.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xFF15151E))
+            .border(1.dp, Color.White.copy(alpha = 0.07f), RoundedCornerShape(14.dp))
+            .bounceClick(0.91f, onClick)
+            .padding(horizontal = 10.dp, vertical = 8.dp)
     ) {
-        Icon(icon, contentDescription = label, tint = TextPrimary, modifier = Modifier.size(22.dp))
+        Icon(icon, contentDescription = label, tint = TextPrimary, modifier = Modifier.size(20.dp))
         Spacer(Modifier.height(4.dp))
-        Text(label, color = TextSecondary, fontSize = 10.sp)
+        Text(label, color = TextSecondary, fontSize = 10.sp, fontWeight = FontWeight.Medium, maxLines = 1)
     }
 }
