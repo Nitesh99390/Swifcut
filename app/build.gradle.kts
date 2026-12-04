@@ -12,8 +12,8 @@ android {
         applicationId = "com.swiftcut.editor"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.0.1"
+        versionCode = 3
+        versionName = "1.0.2"
     }
 
     signingConfigs {
@@ -94,4 +94,11 @@ dependencies {
     // FFmpegKit for 10-hour instant stream-copy muxing & editing
     implementation(libs.ffmpeg.kit.full.gpl)
     implementation(libs.kotlinx.coroutines.android)
+
+    // Coil Compose for fast, OOM-safe image/thumbnail rendering
+    implementation(libs.coil.compose)
+
+    // Gson & DataStore for project drafts and persistent user preferences
+    implementation(libs.gson)
+    implementation(libs.androidx.datastore.preferences)
 }

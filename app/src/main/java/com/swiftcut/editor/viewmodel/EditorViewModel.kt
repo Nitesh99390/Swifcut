@@ -55,6 +55,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun selectAudioMedia(uri: Uri) {
         viewModelScope.launch {
             val name = queryDisplayName(uri)
+            val cleanBaseName = name.substringBeforeLast('.').ifBlank { "SwiftCut_Export" }
             val mime = getApplication<Application>().contentResolver.getType(uri) ?: "audio/mpeg"
             val durationMs = probeDurationMs(uri).coerceAtLeast(1_000L)
             _uiState.update {
@@ -66,29 +67,65 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         durationMs = durationMs,
                         trimStartMs = 0L,
                         trimEndMs = durationMs
+                    ),
+                    exportSettings = it.exportSettings.copy(outputFileName = cleanBaseName)
+                )
+            }
+        }
+    }
+
+    fun updateTextOverlay(
+        text: String,
+        fontSizeSp: Int = _uiState.value.textOverlay?.fontSizeSp ?: 44,
+        colorHex: String = _uiState.value.textOverlay?.colorHex ?: "#FFFFFF",
+        showPill: Boolean = _uiState.value.textOverlay?.showBackgroundPill ?: true
+    ) {
+        _uiState.update {
+            if (text.isBlank()) {
+                it.copy(textOverlay = null)
+            } else {
+                val cur = it.textOverlay
+                it.copy(
+                    textOverlay = TextOverlay(
+                        text = text,
+                        fontSizeSp = fontSizeSp,
+                        colorHex = colorHex,
+                        showBackgroundPill = showPill,
+                        normalizedX = cur?.normalizedX ?: 0.5f,
+                        normalizedY = cur?.normalizedY ?: 0.84f
                     )
                 )
             }
         }
     }
 
-    fun setTextOverlay(text: String) {
-        _uiState.update {
-            it.copy(
-                textOverlay = if (text.isBlank()) null else (it.textOverlay?.copy(text = text) ?: TextOverlay(text = text))
+    fun moveTextOverlay(deltaXNorm: Float, deltaYNorm: Float) {
+        _uiState.update { state ->
+            val cur = state.textOverlay ?: return@update state
+            state.copy(
+                textOverlay = cur.copy(
+                    normalizedX = (cur.normalizedX + deltaXNorm).coerceIn(0.12f, 0.88f),
+                    normalizedY = (cur.normalizedY + deltaYNorm).coerceIn(0.10f, 0.90f)
+                )
             )
         }
     }
 
-    fun updateAudioTrim(startMs: Long, endMs: Long) {
+    fun updateTrimRange(startMs: Long, endMs: Long) {
         _uiState.update { state ->
-            val audio = state.audioClip ?: return@update state
-            state.copy(
-                audioClip = audio.copy(
-                    trimStartMs = startMs.coerceIn(0L, audio.durationMs - 500L),
-                    trimEndMs = endMs.coerceIn(startMs + 500L, audio.durationMs)
-                )
-            )
+            val audio = state.audioClip
+            val visual = state.visualClip
+            if (audio != null) {
+                val s = startMs.coerceIn(0L, (audio.durationMs - 1000L).coerceAtLeast(0L))
+                val e = endMs.coerceIn((s + 1000L).coerceAtMost(audio.durationMs), audio.durationMs)
+                state.copy(audioClip = audio.copy(trimStartMs = s, trimEndMs = e))
+            } else if (visual != null && visual.type == VisualType.STANDARD_VIDEO) {
+                val s = startMs.coerceIn(0L, (visual.durationMs - 1000L).coerceAtLeast(0L))
+                val e = endMs.coerceIn((s + 1000L).coerceAtMost(visual.durationMs), visual.durationMs)
+                state.copy(visualClip = visual.copy(trimStartMs = s, trimEndMs = e))
+            } else {
+                state
+            }
         }
     }
 
@@ -98,10 +135,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setPlaying(playing: Boolean) {
         _uiState.update { it.copy(isPlaying = playing) }
-    }
-
-    fun setZoom(zoom: Float) {
-        _uiState.update { it.copy(zoomLevel = zoom.coerceIn(1f, 20f)) }
     }
 
     fun selectTool(tool: EditorTool) {
@@ -138,7 +171,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update {
                 when (outcome) {
                     is FastRenderEngine.RenderOutcome.Success ->
-                        it.copy(exportState = ExportState.Success(outcome.outputPath, outcome.elapsedSec))
+                        it.copy(
+                            exportState = ExportState.Success(
+                                outputPath = outcome.outputPath,
+                                contentUri = outcome.contentUri,
+                                elapsedSeconds = outcome.elapsedSec
+                            )
+                        )
                     is FastRenderEngine.RenderOutcome.Failure ->
                         it.copy(exportState = ExportState.Error(outcome.reason))
                     FastRenderEngine.RenderOutcome.Cancelled ->

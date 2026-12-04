@@ -2,6 +2,7 @@ package com.swiftcut.editor.ui.components
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -14,18 +15,15 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.swiftcut.editor.model.EditorUiState
 import com.swiftcut.editor.ui.theme.*
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.sin
 
-/**
- * 10-Hour Safe Multi-Track Timeline.
- * Uses O(1) lightweight Canvas rendering (no bitmap strip decoding per second),
- * so even a 10-hour or 24-hour audiobook timeline scrolls at 60fps with zero OOM.
- */
 @Composable
 fun MultiTrackTimeline(
     state: EditorUiState,
@@ -41,7 +39,6 @@ fun MultiTrackTimeline(
             .background(EditorSurface)
             .padding(vertical = 8.dp)
     ) {
-        // Time Ruler Row
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -49,11 +46,12 @@ fun MultiTrackTimeline(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(formatTimecode(0L), color = TextSecondary, fontSize = 10.sp)
+            Text(formatTimecode(totalMs / 4), color = TextSecondary.copy(alpha = 0.7f), fontSize = 10.sp)
             Text(formatTimecode(totalMs / 2), color = TextSecondary, fontSize = 10.sp)
+            Text(formatTimecode((totalMs * 3) / 4), color = TextSecondary.copy(alpha = 0.7f), fontSize = 10.sp)
             Text(formatTimecode(totalMs), color = TextSecondary, fontSize = 10.sp)
         }
 
-        // Interactive Multi-Track Deck with Playhead Overlay
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -71,33 +69,34 @@ fun MultiTrackTimeline(
                 modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // Track 1: Visual Layer (Image / Loop Video / Video)
                 TrackBar(
-                    label = state.visualClip?.let { "${it.type.name.replace("_", " ")} • ${it.displayName}" }
-                        ?: "Tap 'Media' to add Image or Video",
+                    badge = state.visualClip?.type?.badge ?: "MEDIA",
+                    label = state.visualClip?.displayName ?: "Tap 'Media' to add Image or Video",
                     color = if (state.visualClip != null) TrackVisualBlue else EditorCard,
+                    active = state.visualClip != null,
                     showWaveform = false
                 )
 
-                // Track 2: Audio Layer (10-Hour Ready)
                 TrackBar(
+                    badge = "AUDIO",
                     label = state.audioClip?.let {
-                        "AUDIO • ${it.displayName} (${formatTimecode(it.durationMs)})"
+                        val dur = (it.trimEndMs - it.trimStartMs).coerceAtLeast(0L)
+                        "${it.displayName} (${formatTimecode(dur)})"
                     } ?: "Tap 'Audio' to add Long Audio / Voiceover",
                     color = if (state.audioClip != null) TrackAudioAmber else EditorCard,
+                    active = state.audioClip != null,
                     showWaveform = state.audioClip != null
                 )
 
-                // Track 3: Text / Watermark Overlay Layer
                 TrackBar(
-                    label = state.textOverlay?.let { "TEXT • ${it.text}" }
-                        ?: "Tap 'Text' to add Title / Watermark",
+                    badge = "TEXT",
+                    label = state.textOverlay?.text ?: "Tap 'Text' to add Draggable Title / Watermark",
                     color = if (state.textOverlay != null) TrackTextPurple else EditorCard,
+                    active = state.textOverlay != null,
                     showWaveform = false
                 )
             }
 
-            // Playhead vertical line
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val x = size.width * playheadFraction
                 drawLine(
@@ -118,8 +117,10 @@ fun MultiTrackTimeline(
 
 @Composable
 private fun TrackBar(
+    badge: String,
     label: String,
     color: Color,
+    active: Boolean,
     showWaveform: Boolean
 ) {
     Box(
@@ -127,18 +128,23 @@ private fun TrackBar(
             .fillMaxWidth()
             .height(42.dp)
             .clip(RoundedCornerShape(8.dp))
-            .background(color.copy(alpha = 0.22f))
+            .background(if (active) color.copy(alpha = 0.20f) else EditorCard)
+            .border(
+                width = 1.dp,
+                color = if (active) color.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.06f),
+                shape = RoundedCornerShape(8.dp)
+            )
             .padding(horizontal = 10.dp),
         contentAlignment = Alignment.CenterStart
     ) {
         if (showWaveform) {
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val barCount = 60
+                val barCount = 72
                 val step = size.width / barCount
                 val centerY = size.height / 2f
                 for (i in 0 until barCount) {
-                    val amp = (0.25f + 0.65f * kotlin.math.abs(sin(i * 0.7f))).coerceIn(0.2f, 0.9f)
-                    val h = size.height * amp * 0.7f
+                    val amp = (0.22f + 0.68f * abs(sin(i * 0.65f))).coerceIn(0.18f, 0.9f)
+                    val h = size.height * amp * 0.68f
                     drawLine(
                         color = color.copy(alpha = 0.35f),
                         start = Offset(i * step, centerY - h / 2f),
@@ -148,13 +154,29 @@ private fun TrackBar(
                 }
             }
         }
-        Text(
-            text = label,
-            color = TextPrimary,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = badge,
+                color = if (active) color else TextSecondary,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(Color.Black.copy(alpha = 0.45f))
+                    .padding(horizontal = 5.dp, vertical = 2.dp)
+            )
+            Text(
+                text = label,
+                color = if (active) TextPrimary else TextSecondary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
 

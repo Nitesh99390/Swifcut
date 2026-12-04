@@ -9,12 +9,7 @@ import android.provider.MediaStore
 import com.antonkarpenko.ffmpegkit.FFmpegKit
 import com.antonkarpenko.ffmpegkit.FFmpegKitConfig
 import com.antonkarpenko.ffmpegkit.ReturnCode
-import com.swiftcut.editor.model.AudioClip
-import com.swiftcut.editor.model.ExportSettings
-import com.swiftcut.editor.model.OutputContainer
-import com.swiftcut.editor.model.TextOverlay
-import com.swiftcut.editor.model.VisualClip
-import com.swiftcut.editor.model.VisualType
+import com.swiftcut.editor.model.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -26,7 +21,7 @@ import kotlin.coroutines.resume
 class FastRenderEngine(private val context: Context) {
 
     sealed class RenderOutcome {
-        data class Success(val outputPath: String, val elapsedSec: Double) : RenderOutcome()
+        data class Success(val outputPath: String, val contentUri: Uri?, val elapsedSec: Double) : RenderOutcome()
         data class Failure(val reason: String) : RenderOutcome()
         data object Cancelled : RenderOutcome()
     }
@@ -43,11 +38,10 @@ class FastRenderEngine(private val context: Context) {
         }
 
         val startTime = System.currentTimeMillis()
-        val safeName = settings.outputFileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val safeName = settings.outputFileName.ifBlank { "SwiftCut_${System.currentTimeMillis()}" }
+            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
         val fileName = "$safeName.${settings.container.ext}"
 
-        // Write to app cache first (100% writable on Android 10-15 Scoped Storage),
-        // then publish cleanly to MediaStore (Movies/SwiftCut) so Gallery & My Files see it instantly.
         val tempOutputFile = File(context.cacheDir, "export_$fileName")
         if (tempOutputFile.exists()) tempOutputFile.delete()
 
@@ -89,20 +83,21 @@ class FastRenderEngine(private val context: Context) {
         }
 
         onProgress("Saving to Movies/SwiftCut...", 98, "")
-        val savedDisplayPath = saveToMediaStore(tempOutputFile, fileName, settings.container)
+        val saved = saveToMediaStore(tempOutputFile, fileName, settings.container)
         tempOutputFile.delete()
 
-        if (savedDisplayPath == null) {
+        if (saved == null) {
             return@withContext RenderOutcome.Failure("Rendered OK, but failed to save to Gallery/Movies.")
         }
 
         RenderOutcome.Success(
-            outputPath = savedDisplayPath,
+            outputPath = saved.first,
+            contentUri = saved.second,
             elapsedSec = (System.currentTimeMillis() - startTime) / 1000.0
         )
     }
 
-    private fun saveToMediaStore(sourceFile: File, fileName: String, container: OutputContainer): String? {
+    private fun saveToMediaStore(sourceFile: File, fileName: String, container: OutputContainer): Pair<String, Uri?>? {
         val mimeType = if (container == OutputContainer.MKV) "video/x-matroska" else "video/mp4"
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -125,7 +120,7 @@ class FastRenderEngine(private val context: Context) {
                 values.clear()
                 values.put(MediaStore.Video.Media.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
-                "Movies/SwiftCut/$fileName"
+                Pair("Movies/SwiftCut/$fileName", uri)
             } else {
                 val dir = File(
                     Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
@@ -133,7 +128,7 @@ class FastRenderEngine(private val context: Context) {
                 ).apply { mkdirs() }
                 val dest = File(dir, fileName)
                 sourceFile.copyTo(dest, overwrite = true)
-                dest.absolutePath
+                Pair(dest.absolutePath, Uri.fromFile(dest))
             }
         } catch (e: Exception) {
             null
@@ -158,22 +153,32 @@ class FastRenderEngine(private val context: Context) {
             ?: return RenderOutcome.Failure("Could not read image file.")
 
         val baseClip = File(context.cacheDir, "swiftcut_base_10s.mp4")
-        val w = settings.resolution.width
-        val h = settings.resolution.height
+        val w = settings.targetWidth
+        val h = settings.targetHeight
 
-        val vfChain = buildString {
-            append("scale=$w:$h:force_original_aspect_ratio=decrease,pad=$w:$h:(ow-iw)/2:(oh-ih)/2:black")
-            if (textOverlay != null && textOverlay.text.isNotBlank()) {
-                val escaped = escapeDrawtext(textOverlay.text)
-                val xExpr = "(w*${textOverlay.normalizedX}-text_w/2)"
-                val yExpr = "(h*${textOverlay.normalizedY}-text_h/2)"
-                append(",drawtext=text='$escaped':fontcolor=${textOverlay.colorHex}:fontsize=${textOverlay.fontSizeSp}:x=$xExpr:y=$yExpr:box=1:boxcolor=black@0.45:boxborderw=10")
+        val drawtextFilter = buildDrawtextFilter(textOverlay)
+
+        // Build canvas filter (Blur BG, Black Bars, or Crop Fill)
+        val step1Cmd = if (settings.backgroundStyle == CanvasBackgroundStyle.BLUR) {
+            val postText = if (drawtextFilter != null) ",$drawtextFilter" else ""
+            val filterComplex = "[0:v]split=2[bg][fg];" +
+                "[bg]scale=$w:$h:force_original_aspect_ratio=increase,crop=$w:$h,boxblur=25:5[bgb];" +
+                "[fg]scale=$w:$h:force_original_aspect_ratio=decrease[fgs];" +
+                "[bgb][fgs]overlay=(W-w)/2:(H-h)/2$postText[vout]"
+            "-y -loop 1 -framerate 1 -i \"$imagePath\" -t 10 " +
+                "-filter_complex \"$filterComplex\" -map \"[vout]\" " +
+                "-c:v libx264 -tune stillimage -preset ultrafast -r 1 -g 10 -pix_fmt yuv420p -an \"${baseClip.absolutePath}\""
+        } else {
+            val baseScale = if (settings.backgroundStyle == CanvasBackgroundStyle.CROP_FILL) {
+                "scale=$w:$h:force_original_aspect_ratio=increase,crop=$w:$h"
+            } else {
+                "scale=$w:$h:force_original_aspect_ratio=decrease,pad=$w:$h:(ow-iw)/2:(oh-ih)/2:black"
             }
+            val fullVf = if (drawtextFilter != null) "$baseScale,$drawtextFilter" else baseScale
+            "-y -loop 1 -framerate 1 -i \"$imagePath\" -t 10 " +
+                "-vf \"$fullVf\" -c:v libx264 -tune stillimage -preset ultrafast " +
+                "-r 1 -g 10 -pix_fmt yuv420p -an \"${baseClip.absolutePath}\""
         }
-
-        val step1Cmd = "-y -loop 1 -framerate 1 -i \"$imagePath\" -t 10 " +
-            "-vf \"$vfChain\" -c:v libx264 -tune stillimage -preset ultrafast " +
-            "-r 1 -g 10 -pix_fmt yuv420p -an \"${baseClip.absolutePath}\""
 
         val step1Res = runFfmpegAsync(step1Cmd, totalDurationMs = 10_000L) { pct, spd ->
             onProgress("Encoding 10s base loop...", 5 + (pct * 0.15).toInt(), spd)
@@ -220,14 +225,12 @@ class FastRenderEngine(private val context: Context) {
         var loopSourcePath = videoInput
         var tempPreparedLoop: File? = null
 
-        if (textOverlay != null && textOverlay.text.isNotBlank()) {
+        val drawtextFilter = buildDrawtextFilter(textOverlay)
+        if (drawtextFilter != null) {
             onProgress("Baking overlay on short loop...", 10, "")
             val prepared = File(context.cacheDir, "swiftcut_prepared_loop.mp4")
-            val escaped = escapeDrawtext(textOverlay.text)
-            val xExpr = "(w*${textOverlay.normalizedX}-text_w/2)"
-            val yExpr = "(h*${textOverlay.normalizedY}-text_h/2)"
             val bakeCmd = "-y -i \"$videoInput\" " +
-                "-vf \"drawtext=text='$escaped':fontcolor=${textOverlay.colorHex}:fontsize=${textOverlay.fontSizeSp}:x=$xExpr:y=$yExpr:box=1:boxcolor=black@0.45:boxborderw=10\" " +
+                "-vf \"$drawtextFilter\" " +
                 "-c:v h264_mediacodec -b:v 4M -pix_fmt yuv420p -an \"${prepared.absolutePath}\""
 
             val bakeRes = runFfmpegAsync(bakeCmd, totalDurationMs = visual.durationMs.coerceAtLeast(1000L)) { pct, spd ->
@@ -282,6 +285,15 @@ class FastRenderEngine(private val context: Context) {
         return runFfmpegAsync(cmd, totalDurationMs = (visual.trimEndMs - visual.trimStartMs).coerceAtLeast(1000L)) { pct, spd ->
             onProgress("Lossless Stream Copy...", (pct * 0.95).toInt(), spd)
         }
+    }
+
+    private fun buildDrawtextFilter(textOverlay: TextOverlay?): String? {
+        if (textOverlay == null || textOverlay.text.isBlank()) return null
+        val escaped = escapeDrawtext(textOverlay.text)
+        val xExpr = "(w*${String.format(Locale.US, "%.3f", textOverlay.normalizedX)}-text_w/2)"
+        val yExpr = "(h*${String.format(Locale.US, "%.3f", textOverlay.normalizedY)}-text_h/2)"
+        val boxPart = if (textOverlay.showBackgroundPill) ":box=1:boxcolor=black@0.55:boxborderw=14" else ""
+        return "drawtext=text='$escaped':fontcolor=${textOverlay.colorHex}:fontsize=${textOverlay.fontSizeSp}:x=$xExpr:y=$yExpr$boxPart"
     }
 
     private fun resolveAudioCodecArg(audio: AudioClip, container: OutputContainer): String {
@@ -345,7 +357,7 @@ class FastRenderEngine(private val context: Context) {
                 val rc = completedSession.returnCode
                 if (cont.isActive) {
                     when {
-                        ReturnCode.isSuccess(rc) -> cont.resume(RenderOutcome.Success("", 0.0))
+                        ReturnCode.isSuccess(rc) -> cont.resume(RenderOutcome.Success("", null, 0.0))
                         ReturnCode.isCancel(rc) -> cont.resume(RenderOutcome.Cancelled)
                         else -> cont.resume(
                             RenderOutcome.Failure(
