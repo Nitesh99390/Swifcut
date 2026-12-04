@@ -9,10 +9,13 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 
 class ExportForegroundService : Service() {
+
+    private var wakeLock: PowerManager.WakeLock? = null
 
     companion object {
         const val CHANNEL_ID = "swiftcut_export_channel"
@@ -59,6 +62,13 @@ class ExportForegroundService : Service() {
             val nm = getSystemService(NotificationManager::class.java)
             if (nm != null) ensureChannel(nm)
         }
+        runCatching {
+            val pm = getSystemService(PowerManager::class.java)
+            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SwiftCut::ExportWakeLock")?.apply {
+                setReferenceCounted(false)
+                acquire(30 * 60 * 1000L) // Max 30 min safety timeout
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -81,6 +91,14 @@ class ExportForegroundService : Service() {
             stopSelf()
         }
         return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        runCatching {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        }
+        wakeLock = null
+        super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

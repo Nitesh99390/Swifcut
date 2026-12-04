@@ -48,7 +48,15 @@ data class AudioClip(
     val durationMs: Long = 0L,
     val trimStartMs: Long = 0L,
     val trimEndMs: Long = durationMs,
-    val volume: Float = 1.0f
+    val volume: Float = 1.0f,
+    val fadeInSec: Int = 0,
+    val fadeOutSec: Int = 0
+)
+
+data class BgmClip(
+    val uri: Uri,
+    val displayName: String,
+    val volume: Float = 0.15f
 )
 
 data class StickerOverlay(
@@ -68,8 +76,18 @@ data class TextOverlay(
     val fontSizeSp: Int = 46,
     val colorHex: String = "#FFFFFF",
     val showBackgroundPill: Boolean = true,
+    val customFontPath: String? = null,
+    val customFontName: String? = null,
     val normalizedX: Float = 0.5f,
     val normalizedY: Float = 0.85f
+)
+
+data class BatchAudioItem(
+    val id: String = UUID.randomUUID().toString(),
+    val uri: Uri,
+    val displayName: String,
+    val mimeType: String,
+    val durationMs: Long
 )
 
 enum class OutputContainer(val ext: String, val label: String) {
@@ -88,7 +106,8 @@ data class ExportSettings(
     val resolution: ExportResolution = ExportResolution.FHD_1080,
     val aspectRatio: AspectRatioPreset = AspectRatioPreset.LANDSCAPE_16_9,
     val backgroundStyle: CanvasBackgroundStyle = CanvasBackgroundStyle.BLUR,
-    val colorFilter: ColorFilterPreset = ColorFilterPreset.NONE
+    val colorFilter: ColorFilterPreset = ColorFilterPreset.NONE,
+    val animatedNeonBar: Boolean = false
 ) {
     val targetWidth: Int
         get() = if (resolution == ExportResolution.FHD_1080) aspectRatio.w1080 else aspectRatio.w720
@@ -97,12 +116,44 @@ data class ExportSettings(
         get() = if (resolution == ExportResolution.FHD_1080) aspectRatio.h1080 else aspectRatio.h720
 }
 
+data class SavedTemplate(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String,
+    val savedAtMs: Long = System.currentTimeMillis(),
+    val visualUriString: String? = null,
+    val visualName: String? = null,
+    val visualTypeName: String? = null,
+    val bgmUriString: String? = null,
+    val bgmName: String? = null,
+    val bgmVolume: Float = 0.15f,
+    val stickers: List<SavedSticker> = emptyList(),
+    val textLayers: List<TextOverlay> = emptyList(),
+    val aspectRatioName: String = AspectRatioPreset.LANDSCAPE_16_9.name,
+    val backgroundStyleName: String = CanvasBackgroundStyle.BLUR.name,
+    val colorFilterName: String = ColorFilterPreset.NONE.name,
+    val resolutionName: String = ExportResolution.FHD_1080.name,
+    val containerName: String = OutputContainer.MP4.name,
+    val animatedNeonBar: Boolean = false
+)
+
+data class SavedSticker(
+    val id: String,
+    val uriString: String,
+    val displayName: String,
+    val isAnimatedGif: Boolean,
+    val normalizedX: Float,
+    val normalizedY: Float,
+    val widthFraction: Float,
+    val opacity: Float
+)
+
 sealed class ExportState {
     data object Idle : ExportState()
     data class Running(
         val stage: String,
         val progressPercent: Int,
-        val speedLabel: String = ""
+        val speedLabel: String = "",
+        val batchSummary: String = ""
     ) : ExportState()
     data class Success(
         val outputPath: String,
@@ -115,16 +166,32 @@ sealed class ExportState {
 data class EditorUiState(
     val visualClip: VisualClip? = null,
     val audioClip: AudioClip? = null,
+    val bgmClip: BgmClip? = null,
     val stickers: List<StickerOverlay> = emptyList(),
     val selectedStickerId: String? = null,
-    val textOverlay: TextOverlay? = null,
+    val textLayers: List<TextOverlay> = emptyList(),
+    val selectedTextId: String? = null,
+    val batchQueue: List<BatchAudioItem> = emptyList(),
+    val savedTemplates: List<SavedTemplate> = emptyList(),
+    val canUndo: Boolean = false,
+    val canRedo: Boolean = false,
+    val statusToast: String? = null,
     val playheadMs: Long = 0L,
     val isPlaying: Boolean = false,
     val exportSettings: ExportSettings = ExportSettings(),
     val exportState: ExportState = ExportState.Idle
 ) {
-    val hasAnimatedGif: Boolean
-        get() = stickers.any { it.isAnimatedGif }
+    val hasAnimatedVisuals: Boolean
+        get() = stickers.any { it.isAnimatedGif } || exportSettings.animatedNeonBar
+
+    val needsAudioProcessing: Boolean
+        get() {
+            val a = audioClip ?: return false
+            return bgmClip != null ||
+                kotlin.math.abs(a.volume - 1.0f) > 0.05f ||
+                a.fadeInSec > 0 ||
+                a.fadeOutSec > 0
+        }
 
     val totalDurationMs: Long
         get() {

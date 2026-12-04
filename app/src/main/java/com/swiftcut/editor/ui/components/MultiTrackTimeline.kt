@@ -4,6 +4,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -12,6 +13,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
@@ -37,26 +39,60 @@ fun MultiTrackTimeline(
         modifier = modifier
             .fillMaxWidth()
             .background(EditorSurface)
-            .padding(vertical = 6.dp)
+            .padding(top = 6.dp, bottom = 8.dp)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 3.dp),
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(formatTimecode(0L), color = TextSecondary, fontSize = 10.sp)
-            Text(formatTimecode(totalMs / 4), color = TextSecondary.copy(alpha = 0.7f), fontSize = 10.sp)
-            Text(formatTimecode(totalMs / 2), color = TextSecondary, fontSize = 10.sp)
-            Text(formatTimecode((totalMs * 3) / 4), color = TextSecondary.copy(alpha = 0.7f), fontSize = 10.sp)
-            Text(formatTimecode(totalMs), color = TextSecondary, fontSize = 10.sp)
-        }
-
+        // Time Ruler with subtle tick marks
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(176.dp)
                 .padding(horizontal = 12.dp)
+        ) {
+            Column {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(formatTimecode(0L), color = TextSecondary, fontSize = 10.sp)
+                    Text(formatTimecode(totalMs / 4), color = TextSecondary.copy(alpha = 0.65f), fontSize = 10.sp)
+                    Text(formatTimecode(totalMs / 2), color = TextSecondary, fontSize = 10.sp)
+                    Text(formatTimecode((totalMs * 3) / 4), color = TextSecondary.copy(alpha = 0.65f), fontSize = 10.sp)
+                    Text(formatTimecode(totalMs), color = TextSecondary, fontSize = 10.sp)
+                }
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(8.dp)
+                ) {
+                    val ticks = 40
+                    val step = size.width / ticks
+                    for (i in 0..ticks) {
+                        val isMajor = i % 5 == 0
+                        val h = if (isMajor) size.height else size.height * 0.45f
+                        drawLine(
+                            color = Color.White.copy(alpha = if (isMajor) 0.28f else 0.12f),
+                            start = Offset(i * step, size.height - h),
+                            end = Offset(i * step, size.height),
+                            strokeWidth = if (isMajor) 2f else 1f
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(4.dp))
+
+        // Interactive Multi-Track Deck (supports both Tap-to-Jump and Drag-Scrub!)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(174.dp)
+                .padding(horizontal = 12.dp)
+                .pointerInput(totalMs) {
+                    detectTapGestures { offset ->
+                        val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                        onSeek((frac * totalMs).toLong())
+                    }
+                }
                 .pointerInput(totalMs) {
                     detectHorizontalDragGestures { change, _ ->
                         change.consume()
@@ -65,10 +101,7 @@ fun MultiTrackTimeline(
                     }
                 }
         ) {
-            Column(
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
+            Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 TrackBar(
                     badge = state.visualClip?.type?.badge ?: "MEDIA",
                     label = state.visualClip?.displayName ?: "Add Image or Video",
@@ -77,51 +110,60 @@ fun MultiTrackTimeline(
                     showWaveform = false
                 )
 
+                val audio = state.audioClip
+                val trimStartFrac = if (audio != null && audio.durationMs > 0L) (audio.trimStartMs.toFloat() / audio.durationMs) else 0f
+                val trimEndFrac = if (audio != null && audio.durationMs > 0L) (audio.trimEndMs.toFloat() / audio.durationMs) else 1f
+                val audioSummary = audio?.let {
+                    val dur = (it.trimEndMs - it.trimStartMs).coerceAtLeast(0L)
+                    val bgmTag = if (state.bgmClip != null) " + BGM" else ""
+                    val volTag = if (abs(it.volume - 1f) > 0.05f) " ${(it.volume * 100).toInt()}%" else ""
+                    "${it.displayName} (${formatTimecode(dur)})$volTag$bgmTag"
+                } ?: "Add Long Audio / Voiceover"
+
                 TrackBar(
-                    badge = "AUDIO",
-                    label = state.audioClip?.let {
-                        val dur = (it.trimEndMs - it.trimStartMs).coerceAtLeast(0L)
-                        "${it.displayName} (${formatTimecode(dur)})"
-                    } ?: "Add Long Audio / Voiceover",
-                    color = if (state.audioClip != null) TrackAudioAmber else EditorCard,
-                    active = state.audioClip != null,
-                    showWaveform = state.audioClip != null
+                    badge = if (state.bgmClip != null) "MIX" else "AUDIO",
+                    label = audioSummary,
+                    color = if (audio != null) TrackAudioAmber else EditorCard,
+                    active = audio != null,
+                    showWaveform = audio != null,
+                    trimStartFrac = trimStartFrac,
+                    trimEndFrac = trimEndFrac
                 )
 
                 TrackBar(
-                    badge = if (state.hasAnimatedGif) "GIF" else "STICKER",
+                    badge = if (state.hasAnimatedVisuals) "GIF/FX" else "STICKER",
                     label = if (state.stickers.isNotEmpty()) {
                         "${state.stickers.size} layer(s): " + state.stickers.joinToString(", ") { it.displayName }
+                    } else if (state.exportSettings.animatedNeonBar) {
+                        "Animated Neon Pulse Bar active"
                     } else {
                         "Add Animated GIF or PNG Sticker / Logo"
                     },
-                    color = if (state.stickers.isNotEmpty()) Color(0xFF10B981) else EditorCard,
-                    active = state.stickers.isNotEmpty(),
+                    color = if (state.stickers.isNotEmpty() || state.exportSettings.animatedNeonBar) Color(0xFF10B981) else EditorCard,
+                    active = state.stickers.isNotEmpty() || state.exportSettings.animatedNeonBar,
                     showWaveform = false
                 )
 
                 TrackBar(
-                    badge = "TEXT",
-                    label = state.textOverlay?.text ?: "Add Draggable Title / Watermark",
-                    color = if (state.textOverlay != null) TrackTextPurple else EditorCard,
-                    active = state.textOverlay != null,
+                    badge = "TEXT (${state.textLayers.size})",
+                    label = if (state.textLayers.isNotEmpty()) {
+                        state.textLayers.joinToString(" • ") { it.text }
+                    } else {
+                        "Add Multiple Titles / Watermarks + Custom Fonts"
+                    },
+                    color = if (state.textLayers.isNotEmpty()) TrackTextPurple else EditorCard,
+                    active = state.textLayers.isNotEmpty(),
                     showWaveform = false
                 )
             }
 
+            // Crisp Glowing Playhead
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val x = size.width * playheadFraction
-                drawLine(
-                    color = AccentCyan,
-                    start = Offset(x, 0f),
-                    end = Offset(x, size.height),
-                    strokeWidth = 5f
-                )
-                drawCircle(
-                    color = AccentCyan,
-                    radius = 9f,
-                    center = Offset(x, 5f)
-                )
+                drawLine(AccentCyan.copy(alpha = 0.25f), Offset(x, 0f), Offset(x, size.height), strokeWidth = 11f)
+                drawLine(AccentCyan, Offset(x, 0f), Offset(x, size.height), strokeWidth = 4f)
+                drawCircle(Color.White, radius = 6f, center = Offset(x, 6f))
+                drawCircle(AccentCyan, radius = 9f, center = Offset(x, 6f), alpha = 0.45f)
             }
         }
     }
@@ -133,40 +175,41 @@ private fun TrackBar(
     label: String,
     color: Color,
     active: Boolean,
-    showWaveform: Boolean
+    showWaveform: Boolean,
+    trimStartFrac: Float = 0f,
+    trimEndFrac: Float = 1f
 ) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .height(38.dp)
             .clip(RoundedCornerShape(8.dp))
-            .background(if (active) color.copy(alpha = 0.20f) else EditorCard)
-            .border(
-                width = 1.dp,
-                color = if (active) color.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.06f),
-                shape = RoundedCornerShape(8.dp)
-            )
-            .padding(horizontal = 10.dp),
+            .background(if (active) color.copy(alpha = 0.18f) else EditorCard)
+            .border(1.dp, if (active) color.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.06f), RoundedCornerShape(8.dp)),
         contentAlignment = Alignment.CenterStart
     ) {
         if (showWaveform) {
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val barCount = 72
+                // Dim trimmed-out edges if trimmed
+                if (trimStartFrac > 0.01f) {
+                    drawRect(Color.Black.copy(alpha = 0.52f), Offset.Zero, Size(size.width * trimStartFrac, size.height))
+                }
+                if (trimEndFrac < 0.99f) {
+                    val startX = size.width * trimEndFrac
+                    drawRect(Color.Black.copy(alpha = 0.52f), Offset(startX, 0f), Size(size.width - startX, size.height))
+                }
+                val barCount = 76
                 val step = size.width / barCount
                 val centerY = size.height / 2f
                 for (i in 0 until barCount) {
-                    val amp = (0.22f + 0.68f * abs(sin(i * 0.65f))).coerceIn(0.18f, 0.9f)
-                    val h = size.height * amp * 0.68f
-                    drawLine(
-                        color = color.copy(alpha = 0.35f),
-                        start = Offset(i * step, centerY - h / 2f),
-                        end = Offset(i * step, centerY + h / 2f),
-                        strokeWidth = 3f
-                    )
+                    val amp = (0.20f + 0.70f * abs(sin(i * 0.62f))).coerceIn(0.18f, 0.9f)
+                    val h = size.height * amp * 0.66f
+                    drawLine(color.copy(alpha = 0.36f), Offset(i * step, centerY - h / 2f), Offset(i * step, centerY + h / 2f), strokeWidth = 2.8f)
                 }
             }
         }
         Row(
+            modifier = Modifier.padding(horizontal = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -177,7 +220,7 @@ private fun TrackBar(
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier
                     .clip(RoundedCornerShape(4.dp))
-                    .background(Color.Black.copy(alpha = 0.45f))
+                    .background(Color.Black.copy(alpha = 0.50f))
                     .padding(horizontal = 5.dp, vertical = 2.dp)
             )
             Text(

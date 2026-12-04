@@ -2,6 +2,9 @@ package com.swiftcut.editor.engine
 
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -16,17 +19,23 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.util.Locale
 import kotlin.coroutines.resume
+import kotlin.math.abs
 
-/**
- * SwiftCut Pro Base-Loop Baking Engine:
- * - Animated GIFs, PNG Stickers, Blur BG, Color Filters, and Text are baked ONCE into a short
- *   6-10s Base Loop (~1-5s total), then stream-copied (`-stream_loop -1 -c:v copy -c:a copy`)
- *   against 10+ hours of audio in seconds!
- * - Includes pre-export cache cleanup, free-space guard, and automatic hardware->software fallback.
- */
 class FastRenderEngine(private val context: Context) {
+
+    private val defaultSystemFontPath: String?
+
+    init {
+        val fontDir = listOf("/system/fonts", "/system/font", "/product/fonts")
+            .firstOrNull { File(it).isDirectory }
+        if (fontDir != null) {
+            runCatching { FFmpegKitConfig.setFontDirectory(context, fontDir, null) }
+        }
+        defaultSystemFontPath = findSystemFontFile()
+    }
 
     sealed class RenderOutcome {
         data class Success(val outputPath: String, val contentUri: Uri?, val elapsedSec: Double) : RenderOutcome()
@@ -37,8 +46,9 @@ class FastRenderEngine(private val context: Context) {
     suspend fun exportProject(
         visual: VisualClip?,
         audio: AudioClip?,
+        bgm: BgmClip?,
         stickers: List<StickerOverlay>,
-        textOverlay: TextOverlay?,
+        textLayers: List<TextOverlay>,
         settings: ExportSettings,
         onProgress: (stage: String, percent: Int, speed: String) -> Unit
     ): RenderOutcome = withContext(Dispatchers.IO) {
@@ -64,8 +74,9 @@ class FastRenderEngine(private val context: Context) {
             VisualType.STATIC_IMAGE -> exportStaticImageWithBaseLoop(
                 visual = visual,
                 audio = audio,
+                bgm = bgm,
                 stickers = stickers,
-                textOverlay = textOverlay,
+                textLayers = textLayers,
                 settings = settings,
                 outputFile = tempOutputFile,
                 onProgress = onProgress
@@ -74,8 +85,9 @@ class FastRenderEngine(private val context: Context) {
             VisualType.LOOP_VIDEO -> exportLoopVideoFast(
                 visual = visual,
                 audio = audio,
+                bgm = bgm,
                 stickers = stickers,
-                textOverlay = textOverlay,
+                textLayers = textLayers,
                 settings = settings,
                 outputFile = tempOutputFile,
                 onProgress = onProgress
@@ -117,8 +129,9 @@ class FastRenderEngine(private val context: Context) {
     private suspend fun exportStaticImageWithBaseLoop(
         visual: VisualClip,
         audio: AudioClip?,
+        bgm: BgmClip?,
         stickers: List<StickerOverlay>,
-        textOverlay: TextOverlay?,
+        textLayers: List<TextOverlay>,
         settings: ExportSettings,
         outputFile: File,
         onProgress: (String, Int, String) -> Unit
@@ -127,23 +140,27 @@ class FastRenderEngine(private val context: Context) {
             return RenderOutcome.Failure("Add an audio track to generate a long video from an image.")
         }
 
-        val hasGif = stickers.any { it.isAnimatedGif }
-        val baseFps = if (hasGif) 15 else 1
-        val baseDurSec = if (hasGif) 6 else 10
+        val hasMotion = stickers.any { it.isAnimatedGif } || settings.animatedNeonBar
+        val baseFps = if (hasMotion) 15 else 1
+        val baseDurSec = if (hasMotion) 6 else 10
 
         onProgress(
-            if (hasGif) "Baking animated GIF base loop (${baseFps}fps)..." else "Preparing 1-FPS base loop...",
+            if (hasMotion) "Baking animated base loop (${baseFps}fps)..." else "Preparing 1-FPS base loop...",
             5,
             ""
         )
 
-        val imagePath = copySmallFileToCache(visual.uri, "swiftcut_cover_img.jpg")
-            ?: return RenderOutcome.Failure("Could not read image file.")
+        // Normalize HEIC / AVIF / WebP / EXIF-rotated camera photos into a clean RGB JPEG
+        val imagePath = normalizeImageToJpg(visual.uri, "swiftcut_cover_img.jpg")
+            ?: return RenderOutcome.Failure("Could not decode image file. Try another image.")
 
-        // Copy stickers/GIFs to cache so FFmpeg image2/gif demuxers read them reliably
         val preparedStickers = stickers.mapIndexedNotNull { idx, st ->
-            val ext = if (st.isAnimatedGif) "gif" else "png"
-            val path = copySmallFileToCache(st.uri, "swiftcut_st_${idx}.$ext")
+            val path = if (st.isAnimatedGif) {
+                copySmallFileToCache(st.uri, "swiftcut_st_${idx}.gif")
+            } else {
+                normalizeStickerToPng(st.uri, "swiftcut_st_${idx}.png")
+                    ?: copySmallFileToCache(st.uri, "swiftcut_st_${idx}.png")
+            }
             if (path != null) Pair(st, path) else null
         }
 
@@ -154,24 +171,20 @@ class FastRenderEngine(private val context: Context) {
         val inputs = StringBuilder()
         inputs.append("-loop 1 -framerate $baseFps -i \"$imagePath\" ")
         preparedStickers.forEach { (st, path) ->
-            if (st.isAnimatedGif) {
-                inputs.append("-ignore_loop 0 -i \"$path\" ")
-            } else {
-                inputs.append("-loop 1 -framerate $baseFps -i \"$path\" ")
-            }
+            if (st.isAnimatedGif) inputs.append("-ignore_loop 0 -i \"$path\" ")
+            else inputs.append("-loop 1 -framerate $baseFps -i \"$path\" ")
         }
 
-        // Build unified filter_complex: Canvas -> Color Filter -> Stickers/GIFs -> Text
         val fc = StringBuilder()
         if (settings.backgroundStyle == CanvasBackgroundStyle.BLUR) {
-            fc.append("[0:v]split=2[bg][fg];")
+            fc.append("[0:v]format=yuv420p,split=2[bg][fg];")
             fc.append("[bg]scale=$w:$h:force_original_aspect_ratio=increase,crop=$w:$h,boxblur=10:2[bgb];")
             fc.append("[fg]scale=$w:$h:force_original_aspect_ratio=decrease[fgs];")
             fc.append("[bgb][fgs]overlay=(W-w)/2:(H-h)/2[v0];")
         } else if (settings.backgroundStyle == CanvasBackgroundStyle.CROP_FILL) {
-            fc.append("[0:v]scale=$w:$h:force_original_aspect_ratio=increase,crop=$w:$h[v0];")
+            fc.append("[0:v]format=yuv420p,scale=$w:$h:force_original_aspect_ratio=increase,crop=$w:$h[v0];")
         } else {
-            fc.append("[0:v]scale=$w:$h:force_original_aspect_ratio=decrease,pad=$w:$h:(ow-iw)/2:(oh-ih)/2:black[v0];")
+            fc.append("[0:v]format=yuv420p,scale=$w:$h:force_original_aspect_ratio=decrease,pad=$w:$h:(ow-iw)/2:(oh-ih)/2:black[v0];")
         }
 
         var currentTag = "[v0]"
@@ -183,69 +196,74 @@ class FastRenderEngine(private val context: Context) {
 
         preparedStickers.forEachIndexed { idx, (st, _) ->
             val inputIdx = idx + 1
-            val targetStW = (w * st.widthFraction).toInt().coerceAtLeast(32)
+            val targetStW = ((w * st.widthFraction).toInt().coerceAtLeast(32) / 2) * 2
             val stTag = "[st$idx]"
             val nextTag = "[vst$idx]"
             val alphaPart = if (st.opacity < 0.99f) {
                 ",format=rgba,colorchannelmixer=aa=${String.format(Locale.US, "%.2f", st.opacity)}"
-            } else {
-                ",format=rgba"
-            }
-            fc.append("[$inputIdx:v]scale=$targetStW:-1$alphaPart$stTag;")
+            } else ",format=rgba"
+            fc.append("[$inputIdx:v]scale=$targetStW:-2$alphaPart$stTag;")
             val xExpr = "(W*${String.format(Locale.US, "%.3f", st.normalizedX)}-w/2)"
             val yExpr = "(H*${String.format(Locale.US, "%.3f", st.normalizedY)}-h/2)"
             fc.append("$currentTag${stTag}overlay=x=$xExpr:y=$yExpr:shortest=1$nextTag;")
             currentTag = nextTag
         }
 
-        val drawtext = buildDrawtextFilter(textOverlay)
-        if (drawtext != null) {
-            fc.append("$currentTag$drawtext[vout]")
-            currentTag = "[vout]"
-        } else {
-            // Trim trailing semicolon
-            if (fc.endsWith(";")) fc.deleteCharAt(fc.length - 1)
+        if (settings.animatedNeonBar) {
+            val barW = (((w * 0.28f).toInt().coerceAtLeast(120)) / 2) * 2
+            fc.append("color=c=0x22D3EE@0.85:s=${barW}x8:r=$baseFps:d=$baseDurSec,format=rgba[nbar];")
+            fc.append("$currentTag[nbar]overlay=x='(W-w)/2+(W*0.32)*sin(2*PI*t/$baseDurSec)':y=H-22:shortest=1[vbar];")
+            currentTag = "[vbar]"
         }
 
-        val tuneArg = if (hasGif) "" else "-tune stillimage"
+        val activeTexts = textLayers.filter { it.text.isNotBlank() }
+        if (activeTexts.isNotEmpty()) {
+            val textFilters = activeTexts.mapNotNull { buildDrawtextFilter(it) }
+            if (textFilters.isNotEmpty()) {
+                fc.append("$currentTag${textFilters.joinToString(",")},format=yuv420p[vout]")
+                currentTag = "[vout]"
+            } else if (fc.endsWith(";")) {
+                fc.deleteCharAt(fc.length - 1)
+            }
+        } else if (fc.endsWith(";")) {
+            fc.deleteCharAt(fc.length - 1)
+        }
+
+        val tuneArg = if (hasMotion) "" else "-tune stillimage"
         val step1Cmd = "-y $inputs -t $baseDurSec " +
             "-filter_complex \"$fc\" -map \"$currentTag\" " +
             "-c:v libx264 $tuneArg -preset ultrafast -r $baseFps -g ${baseFps * 2} -pix_fmt yuv420p -an \"${baseClip.absolutePath}\""
 
         val step1Res = runFfmpegWithFallback(step1Cmd, totalDurationMs = baseDurSec * 1000L) { pct, spd ->
             onProgress(
-                if (hasGif) "Baking GIF & Stickers loop..." else "Encoding 1-FPS base loop...",
+                if (hasMotion) "Baking animated base loop..." else "Encoding 1-FPS base loop...",
                 5 + (pct * 0.20).toInt(),
                 spd
             )
         }
         if (step1Res !is RenderOutcome.Success) return step1Res
 
-        val audioInput = resolveDirectSafPath(audio.uri)
-            ?: return RenderOutcome.Failure("Could not access audio file via SAF.")
-
-        val targetDurMs = (audio.trimEndMs - audio.trimStartMs).coerceAtLeast(1000L)
-        val audioCodecArg = resolveAudioCodecArg(audio, settings.container)
-        val trimArgs = buildAudioTrimArgs(audio)
-        val movFlags = if (settings.container == OutputContainer.MP4) "-movflags +faststart" else ""
-
-        val step2Cmd = "-y -stream_loop -1 -i \"${baseClip.absolutePath}\" " +
-            "$trimArgs -i \"$audioInput\" " +
-            "-map 0:v:0 -map 1:a:0 -c:v copy $audioCodecArg -shortest $movFlags \"${outputFile.absolutePath}\""
-
-        val step2Res = runFfmpegAsync(step2Cmd, totalDurationMs = targetDurMs) { pct, spd ->
-            onProgress("Instant Stream-Copy Muxing...", 25 + (pct * 0.70).toInt(), spd)
-        }
+        val res = muxVideoWithAudioStudio(
+            loopVideoPath = baseClip.absolutePath,
+            audio = audio,
+            bgm = bgm,
+            settings = settings,
+            outputFile = outputFile,
+            progressOffset = 25,
+            progressSpan = 70,
+            onProgress = onProgress
+        )
 
         baseClip.delete()
-        return step2Res
+        return res
     }
 
     private suspend fun exportLoopVideoFast(
         visual: VisualClip,
         audio: AudioClip?,
+        bgm: BgmClip?,
         stickers: List<StickerOverlay>,
-        textOverlay: TextOverlay?,
+        textLayers: List<TextOverlay>,
         settings: ExportSettings,
         outputFile: File,
         onProgress: (String, Int, String) -> Unit
@@ -256,22 +274,23 @@ class FastRenderEngine(private val context: Context) {
 
         val videoInput = resolveDirectSafPath(visual.uri)
             ?: return RenderOutcome.Failure("Could not access loop video.")
-        val audioInput = resolveDirectSafPath(audio.uri)
-            ?: return RenderOutcome.Failure("Could not access audio file.")
 
         var loopSourcePath = videoInput
         var tempPreparedLoop: File? = null
 
-        val needsBake = stickers.isNotEmpty() ||
-            (textOverlay != null && textOverlay.text.isNotBlank()) ||
-            settings.colorFilter != ColorFilterPreset.NONE
+        val activeTexts = textLayers.filter { it.text.isNotBlank() }
+        val needsBake = stickers.isNotEmpty() || activeTexts.isNotEmpty() || settings.colorFilter != ColorFilterPreset.NONE
 
         if (needsBake) {
             onProgress("Baking effects onto short loop...", 10, "")
             val prepared = File(context.cacheDir, "swiftcut_prepared_loop.mp4")
             val preparedStickers = stickers.mapIndexedNotNull { idx, st ->
-                val ext = if (st.isAnimatedGif) "gif" else "png"
-                val path = copySmallFileToCache(st.uri, "swiftcut_vst_${idx}.$ext")
+                val path = if (st.isAnimatedGif) {
+                    copySmallFileToCache(st.uri, "swiftcut_vst_${idx}.gif")
+                } else {
+                    normalizeStickerToPng(st.uri, "swiftcut_vst_${idx}.png")
+                        ?: copySmallFileToCache(st.uri, "swiftcut_vst_${idx}.png")
+                }
                 if (path != null) Pair(st, path) else null
             }
 
@@ -282,7 +301,9 @@ class FastRenderEngine(private val context: Context) {
             }
 
             val fc = StringBuilder()
-            var currentTag = "[0:v]"
+            fc.append("[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p[vbase];")
+            var currentTag = "[vbase]"
+
             val colorFilter = settings.colorFilter.ffmpegFilter
             if (colorFilter != null) {
                 fc.append("$currentTag$colorFilter[vcol];")
@@ -295,19 +316,17 @@ class FastRenderEngine(private val context: Context) {
                 val nextTag = "[vst$idx]"
                 val alphaPart = if (st.opacity < 0.99f) {
                     "format=rgba,colorchannelmixer=aa=${String.format(Locale.US, "%.2f", st.opacity)}"
-                } else {
-                    "format=rgba"
-                }
-                fc.append("[$inputIdx:v]scale=iw*${String.format(Locale.US, "%.2f", st.widthFraction * 2f)}:-1,$alphaPart$stTag;")
+                } else "format=rgba"
+                fc.append("[$inputIdx:v]scale=trunc(iw*${String.format(Locale.US, "%.2f", st.widthFraction * 2f)}/2)*2:-2,$alphaPart$stTag;")
                 val xExpr = "(W*${String.format(Locale.US, "%.3f", st.normalizedX)}-w/2)"
                 val yExpr = "(H*${String.format(Locale.US, "%.3f", st.normalizedY)}-h/2)"
                 fc.append("$currentTag${stTag}overlay=x=$xExpr:y=$yExpr:shortest=1$nextTag;")
                 currentTag = nextTag
             }
 
-            val drawtext = buildDrawtextFilter(textOverlay)
-            if (drawtext != null) {
-                fc.append("$currentTag$drawtext[vout]")
+            val textFilters = activeTexts.mapNotNull { buildDrawtextFilter(it) }
+            if (textFilters.isNotEmpty()) {
+                fc.append("$currentTag${textFilters.joinToString(",")},format=yuv420p[vout]")
                 currentTag = "[vout]"
             } else if (fc.endsWith(";")) {
                 fc.deleteCharAt(fc.length - 1)
@@ -324,21 +343,122 @@ class FastRenderEngine(private val context: Context) {
             tempPreparedLoop = prepared
         }
 
-        val targetDurMs = (audio.trimEndMs - audio.trimStartMs).coerceAtLeast(1000L)
-        val audioCodecArg = resolveAudioCodecArg(audio, settings.container)
-        val trimArgs = buildAudioTrimArgs(audio)
-        val movFlags = if (settings.container == OutputContainer.MP4) "-movflags +faststart" else ""
-
-        val muxCmd = "-y -stream_loop -1 -i \"$loopSourcePath\" " +
-            "$trimArgs -i \"$audioInput\" " +
-            "-map 0:v:0 -map 1:a:0 -c:v copy $audioCodecArg -shortest $movFlags \"${outputFile.absolutePath}\""
-
-        val res = runFfmpegAsync(muxCmd, totalDurationMs = targetDurMs) { pct, spd ->
-            onProgress("Instant Stream-Copy Loop Muxing...", 35 + (pct * 0.60).toInt(), spd)
-        }
+        val res = muxVideoWithAudioStudio(
+            loopVideoPath = loopSourcePath,
+            audio = audio,
+            bgm = bgm,
+            settings = settings,
+            outputFile = outputFile,
+            progressOffset = 35,
+            progressSpan = 60,
+            onProgress = onProgress
+        )
 
         tempPreparedLoop?.delete()
         return res
+    }
+
+    private suspend fun muxVideoWithAudioStudio(
+        loopVideoPath: String,
+        audio: AudioClip,
+        bgm: BgmClip?,
+        settings: ExportSettings,
+        outputFile: File,
+        progressOffset: Int,
+        progressSpan: Int,
+        onProgress: (String, Int, String) -> Unit
+    ): RenderOutcome {
+        val safAudio = resolveDirectSafPath(audio.uri)
+            ?: return RenderOutcome.Failure("Could not access audio file.")
+
+        val primaryResult = executeMuxCommand(
+            loopVideoPath = loopVideoPath,
+            audioPath = safAudio,
+            audio = audio,
+            bgm = bgm,
+            settings = settings,
+            outputFile = outputFile,
+            progressOffset = progressOffset,
+            progressSpan = progressSpan,
+            onProgress = onProgress
+        )
+
+        // OEM SAF fallback: if saf: protocol fails on a specific device/file manager, copy to cache & retry
+        if (primaryResult is RenderOutcome.Failure && safAudio.startsWith("saf:")) {
+            onProgress("Retrying via local cache buffer...", progressOffset, "")
+            val ext = audio.displayName.substringAfterLast('.', "m4a").take(5)
+            val cachedAudio = copySmallFileToCache(audio.uri, "swiftcut_audio_buf.$ext")
+            if (cachedAudio != null) {
+                val retryRes = executeMuxCommand(
+                    loopVideoPath = loopVideoPath,
+                    audioPath = cachedAudio,
+                    audio = audio,
+                    bgm = bgm,
+                    settings = settings,
+                    outputFile = outputFile,
+                    progressOffset = progressOffset,
+                    progressSpan = progressSpan,
+                    onProgress = onProgress
+                )
+                File(cachedAudio).delete()
+                return retryRes
+            }
+        }
+        return primaryResult
+    }
+
+    private suspend fun executeMuxCommand(
+        loopVideoPath: String,
+        audioPath: String,
+        audio: AudioClip,
+        bgm: BgmClip?,
+        settings: ExportSettings,
+        outputFile: File,
+        progressOffset: Int,
+        progressSpan: Int,
+        onProgress: (String, Int, String) -> Unit
+    ): RenderOutcome {
+        val targetDurMs = (audio.trimEndMs - audio.trimStartMs).coerceAtLeast(1000L)
+        val targetDurSec = targetDurMs / 1000.0
+        val trimArgs = buildAudioTrimArgs(audio)
+        val movFlags = if (settings.container == OutputContainer.MP4) "-movflags +faststart" else ""
+        val needsAudioFx = bgm != null || abs(audio.volume - 1.0f) > 0.05f || audio.fadeInSec > 0 || audio.fadeOutSec > 0
+
+        val cmd = if (!needsAudioFx) {
+            val audioCodecArg = resolveAudioCodecArg(audio, settings.container)
+            "-y -stream_loop -1 -i \"$loopVideoPath\" $trimArgs -i \"$audioPath\" " +
+                "-map 0:v:0 -map 1:a:0 -c:v copy $audioCodecArg -shortest $movFlags \"${outputFile.absolutePath}\""
+        } else {
+            val mainChain = mutableListOf<String>()
+            if (abs(audio.volume - 1.0f) > 0.05f) {
+                mainChain.add("volume=${String.format(Locale.US, "%.2f", audio.volume)}")
+            }
+            if (audio.fadeInSec > 0) {
+                mainChain.add("afade=t=in:st=0:d=${audio.fadeInSec}")
+            }
+            if (audio.fadeOutSec > 0 && targetDurSec > audio.fadeOutSec + 1.0) {
+                val fadeOutStart = String.format(Locale.US, "%.2f", targetDurSec - audio.fadeOutSec)
+                mainChain.add("afade=t=out:st=$fadeOutStart:d=${audio.fadeOutSec}")
+            }
+            val mainFilter = if (mainChain.isEmpty()) "anull" else mainChain.joinToString(",")
+
+            if (bgm != null) {
+                val bgmInput = resolveDirectSafPath(bgm.uri)
+                    ?: return RenderOutcome.Failure("Could not access BGM audio file.")
+                val bgmVol = String.format(Locale.US, "%.2f", bgm.volume)
+                val afc = "[1:a]$mainFilter[a1];[2:a]volume=$bgmVol[a2];[a1][a2]amix=inputs=2:duration=first:dropout_transition=2[aout]"
+                "-y -stream_loop -1 -i \"$loopVideoPath\" $trimArgs -i \"$audioPath\" -stream_loop -1 -i \"$bgmInput\" " +
+                    "-filter_complex \"$afc\" -map 0:v:0 -map \"[aout]\" -c:v copy -c:a aac -b:a 128k -shortest $movFlags \"${outputFile.absolutePath}\""
+            } else {
+                "-y -stream_loop -1 -i \"$loopVideoPath\" $trimArgs -i \"$audioPath\" " +
+                    "-map 0:v:0 -map 1:a:0 -c:v copy -af \"$mainFilter\" -c:a aac -b:a 128k -shortest $movFlags \"${outputFile.absolutePath}\""
+            }
+        }
+
+        val label = if (needsAudioFx) "Mixing Audio Studio + Stream-Copy Video..." else "Instant Stream-Copy Muxing..."
+        return runFfmpegAsync(cmd, totalDurationMs = targetDurMs) { pct, spd ->
+            onProgress(label, progressOffset + ((pct * progressSpan) / 100), spd)
+        }
     }
 
     private suspend fun exportStandardVideoFast(
@@ -385,6 +505,68 @@ class FastRenderEngine(private val context: Context) {
         return primary
     }
 
+    private fun findSystemFontFile(): String? {
+        val preferred = listOf(
+            "/system/fonts/Roboto-Bold.ttf",
+            "/system/fonts/Roboto-Regular.ttf",
+            "/system/fonts/NotoSans-Bold.ttf",
+            "/system/fonts/NotoSans-Regular.ttf",
+            "/system/fonts/DroidSans-Bold.ttf",
+            "/system/fonts/DroidSans.ttf",
+            "/product/fonts/Roboto-Regular.ttf"
+        )
+        preferred.firstOrNull { File(it).exists() }?.let { return it }
+        // Fallback: pick any readable .ttf in /system/fonts
+        return File("/system/fonts").listFiles()
+            ?.firstOrNull { it.isFile && it.name.endsWith(".ttf", ignoreCase = true) }
+            ?.absolutePath
+    }
+
+    private fun normalizeImageToJpg(uri: Uri, targetName: String): String? {
+        return try {
+            val bitmap = decodeBitmapSafe(uri, maxDim = 2160) ?: return copySmallFileToCache(uri, targetName)
+            val out = File(context.cacheDir, targetName)
+            FileOutputStream(out).use { fos ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 92, fos)
+            }
+            bitmap.recycle()
+            out.absolutePath
+        } catch (_: Throwable) {
+            copySmallFileToCache(uri, targetName)
+        }
+    }
+
+    private fun normalizeStickerToPng(uri: Uri, targetName: String): String? {
+        return try {
+            val bitmap = decodeBitmapSafe(uri, maxDim = 1080) ?: return null
+            val out = File(context.cacheDir, targetName)
+            FileOutputStream(out).use { fos ->
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)
+            }
+            bitmap.recycle()
+            out.absolutePath
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun decodeBitmapSafe(uri: Uri, maxDim: Int): Bitmap? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val source = ImageDecoder.createSource(context.contentResolver, uri)
+            ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                val w = info.size.width
+                val h = info.size.height
+                if (w > maxDim || h > maxDim) {
+                    val scale = maxDim.toFloat() / maxOf(w, h).toFloat()
+                    decoder.setTargetSize((w * scale).toInt().coerceAtLeast(1), (h * scale).toInt().coerceAtLeast(1))
+                }
+            }
+        } else {
+            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+        }
+    }
+
     private fun saveToMediaStore(sourceFile: File, fileName: String, container: OutputContainer): Pair<String, Uri?>? {
         val mimeType = if (container == OutputContainer.MKV) "video/x-matroska" else "video/mp4"
         return try {
@@ -396,24 +578,16 @@ class FastRenderEngine(private val context: Context) {
                     put(MediaStore.Video.Media.IS_PENDING, 1)
                 }
                 val resolver = context.contentResolver
-                val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
-                    ?: return null
-
+                val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
                 resolver.openOutputStream(uri)?.use { out ->
-                    FileInputStream(sourceFile).use { input ->
-                        input.copyTo(out, bufferSize = 1024 * 256)
-                    }
+                    FileInputStream(sourceFile).use { input -> input.copyTo(out, bufferSize = 1024 * 256) }
                 } ?: return null
-
                 values.clear()
                 values.put(MediaStore.Video.Media.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
                 Pair("Movies/SwiftCut/$fileName", uri)
             } else {
-                val dir = File(
-                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
-                    "SwiftCut"
-                ).apply { mkdirs() }
+                val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "SwiftCut").apply { mkdirs() }
                 val dest = File(dir, fileName)
                 sourceFile.copyTo(dest, overwrite = true)
                 Pair(dest.absolutePath, Uri.fromFile(dest))
@@ -426,9 +600,7 @@ class FastRenderEngine(private val context: Context) {
     private fun cleanupOldCacheFiles() {
         runCatching {
             context.cacheDir.listFiles()?.forEach { file ->
-                if (file.name.startsWith("swiftcut_")) {
-                    file.delete()
-                }
+                if (file.name.startsWith("swiftcut_")) file.delete()
             }
         }
     }
@@ -437,18 +609,22 @@ class FastRenderEngine(private val context: Context) {
         return try {
             val stat = StatFs(context.cacheDir.absolutePath)
             stat.availableBytes / (1024L * 1024L)
-        } catch (_: Exception) {
-            -1L
-        }
+        } catch (_: Exception) { -1L }
     }
 
-    private fun buildDrawtextFilter(textOverlay: TextOverlay?): String? {
-        if (textOverlay == null || textOverlay.text.isBlank()) return null
+    private fun buildDrawtextFilter(textOverlay: TextOverlay): String? {
+        if (textOverlay.text.isBlank()) return null
+        val fontPath = when {
+            !textOverlay.customFontPath.isNullOrBlank() && File(textOverlay.customFontPath).exists() -> textOverlay.customFontPath
+            defaultSystemFontPath != null -> defaultSystemFontPath
+            else -> null
+        }
         val escaped = escapeDrawtext(textOverlay.text)
         val xExpr = "(w*${String.format(Locale.US, "%.3f", textOverlay.normalizedX)}-text_w/2)"
         val yExpr = "(h*${String.format(Locale.US, "%.3f", textOverlay.normalizedY)}-text_h/2)"
         val boxPart = if (textOverlay.showBackgroundPill) ":box=1:boxcolor=black@0.55:boxborderw=14" else ""
-        return "drawtext=text='$escaped':fontcolor=${textOverlay.colorHex}:fontsize=${textOverlay.fontSizeSp}:x=$xExpr:y=$yExpr$boxPart"
+        val fontPart = if (fontPath != null) ":fontfile='$fontPath'" else ""
+        return "drawtext=text='$escaped'$fontPart:fontcolor=${textOverlay.colorHex}:fontsize=${textOverlay.fontSizeSp}:x=$xExpr:y=$yExpr$boxPart"
     }
 
     private fun resolveAudioCodecArg(audio: AudioClip, container: OutputContainer): String {
@@ -495,10 +671,7 @@ class FastRenderEngine(private val context: Context) {
     }
 
     private fun escapeDrawtext(text: String): String {
-        return text
-            .replace("\\", "\\\\")
-            .replace(":", "\\:")
-            .replace("'", "\\'")
+        return text.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
     }
 
     private suspend fun runFfmpegAsync(
@@ -525,17 +698,12 @@ class FastRenderEngine(private val context: Context) {
             { },
             { stats ->
                 val timeMs = stats.time.toLong()
-                val pct = if (totalDurationMs > 0L) {
-                    ((timeMs * 100) / totalDurationMs).toInt().coerceIn(0, 99)
-                } else 0
+                val pct = if (totalDurationMs > 0L) ((timeMs * 100) / totalDurationMs).toInt().coerceIn(0, 99) else 0
                 val speed = if (stats.speed > 0f) String.format(Locale.US, "%.1fx", stats.speed) else ""
                 onProgress(pct, speed)
             }
         )
-
-        cont.invokeOnCancellation {
-            FFmpegKit.cancel(session.sessionId)
-        }
+        cont.invokeOnCancellation { FFmpegKit.cancel(session.sessionId) }
     }
 
     fun cancelAll() {
