@@ -58,6 +58,8 @@ fun PreviewCanvas(
     onCenterSelected: () -> Unit,
     onEditSelected: () -> Unit,
     onDeleteSelected: () -> Unit,
+    isFullscreen: Boolean = false,
+    onToggleFullscreen: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
@@ -239,6 +241,42 @@ fun PreviewCanvas(
                     )
                 }
             }
+        }
+
+        // LibreCuts-style Floating Timecode Pill (Bottom-Left)
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(start = 14.dp, bottom = 14.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .background(Color.Black.copy(alpha = 0.72f))
+                .padding(horizontal = 12.dp, vertical = 5.dp)
+        ) {
+            Text(
+                text = "${formatTimecode(state.playheadMs)} / ${formatTimecode(state.totalDurationMs)}",
+                color = Color.White,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+
+        // LibreCuts-style Circular Fullscreen Button (Bottom-Right)
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 14.dp, bottom = 14.dp)
+                .size(36.dp)
+                .clip(androidx.compose.foundation.shape.CircleShape)
+                .background(Color.Black.copy(alpha = 0.65f))
+                .clickable(onClick = onToggleFullscreen),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                contentDescription = "Fullscreen",
+                tint = Color.White,
+                modifier = Modifier.size(20.dp)
+            )
         }
 
         // Floating Quick-Action Pill when a Sticker or Text layer is selected

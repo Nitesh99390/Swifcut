@@ -1,5 +1,6 @@
 package com.swiftcut.editor.ui.screens
 
+import android.content.Intent
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
@@ -10,7 +11,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -23,20 +23,18 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
 import com.swiftcut.editor.model.EditorUiState
 import com.swiftcut.editor.model.ExportResolution
 import com.swiftcut.editor.model.OutputContainer
 import com.swiftcut.editor.model.SavedTemplate
-import android.content.Intent
-import androidx.compose.ui.layout.ContentScale
-import coil.compose.AsyncImage
-import androidx.compose.ui.platform.LocalContext
-import com.swiftcut.editor.model.ExportedVideoItem
 import com.swiftcut.editor.ui.components.bounceClick
 import com.swiftcut.editor.ui.components.formatTimecode
 import com.swiftcut.editor.ui.theme.*
@@ -59,13 +57,13 @@ fun AnimatedSplashOverlay(onFinished: () -> Unit) {
     )
     val alpha by animateFloatAsState(
         targetValue = if (started) 1f else 0f,
-        animationSpec = tween(420),
+        animationSpec = tween(400),
         label = "splash_alpha"
     )
 
     LaunchedEffect(Unit) {
         started = true
-        delay(950L)
+        delay(850L)
         onFinished()
     }
 
@@ -73,9 +71,7 @@ fun AnimatedSplashOverlay(onFinished: () -> Unit) {
         modifier = Modifier
             .fillMaxSize()
             .background(
-                Brush.radialGradient(
-                    colors = listOf(Color(0xFF0E2A38), AmoledBlack)
-                )
+                Brush.radialGradient(colors = listOf(Color(0xFF2D0E1D), AmoledBlack))
             ),
         contentAlignment = Alignment.Center
     ) {
@@ -85,19 +81,17 @@ fun AnimatedSplashOverlay(onFinished: () -> Unit) {
         ) {
             Box(
                 modifier = Modifier
-                    .size(88.dp)
+                    .size(86.dp)
                     .clip(RoundedCornerShape(26.dp))
-                    .background(
-                        Brush.linearGradient(listOf(AccentCyan, Color(0xFF3B82F6)))
-                    ),
+                    .background(Brush.linearGradient(listOf(AccentCyan, AccentCyanGlow))),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(Icons.Default.Bolt, contentDescription = null, tint = Color.Black, modifier = Modifier.size(48.dp))
+                Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Color.White, modifier = Modifier.size(50.dp))
             }
-            Spacer(Modifier.height(18.dp))
-            Text("SwiftCut", color = TextPrimary, fontSize = 30.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 0.5.sp)
+            Spacer(Modifier.height(16.dp))
+            Text("SwiftCut", color = TextPrimary, fontSize = 30.sp, fontWeight = FontWeight.ExtraBold)
             Spacer(Modifier.height(4.dp))
-            Text("10-HOUR INSTANT STUDIO", color = AccentCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+            Text("FAST VIDEO STUDIO", color = AccentCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
         }
     }
 }
@@ -106,7 +100,7 @@ fun AnimatedSplashOverlay(onFinished: () -> Unit) {
 fun HomeScreen(
     state: EditorUiState,
     onNewProject: () -> Unit,
-    onFast10HrMode: () -> Unit,
+    onResumeProject: () -> Unit,
     onOpenBatchMode: () -> Unit,
     onLoadTemplate: (SavedTemplate) -> Unit,
     onDeleteTemplate: (String) -> Unit,
@@ -117,28 +111,25 @@ fun HomeScreen(
     val context = LocalContext.current
     var activeTab by remember { mutableStateOf(HomeTab.HOME) }
     val haptic = LocalHapticFeedback.current
-
-    // Staggered entrance animation for cards
     var visible by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { visible = true }
 
     Scaffold(
         containerColor = AmoledBlack,
         bottomBar = {
-            // Modern Floating Pill Bottom Bar
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(30.dp))
-                        .background(Color(0xFF14141C))
-                        .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(30.dp))
+                        .clip(RoundedCornerShape(32.dp))
+                        .background(Color(0xFF14141B))
+                        .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(32.dp))
                         .padding(6.dp),
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically
@@ -149,9 +140,7 @@ fun HomeScreen(
                             modifier = Modifier
                                 .weight(1f)
                                 .clip(RoundedCornerShape(24.dp))
-                                .background(
-                                    if (selected) AccentCyan.copy(alpha = 0.16f) else Color.Transparent
-                                )
+                                .background(if (selected) AccentCyan.copy(alpha = 0.16f) else Color.Transparent)
                                 .border(
                                     width = if (selected) 1.dp else 0.dp,
                                     color = if (selected) AccentCyan.copy(alpha = 0.45f) else Color.Transparent,
@@ -188,8 +177,7 @@ fun HomeScreen(
         AnimatedContent(
             targetState = activeTab,
             transitionSpec = {
-                fadeIn(tween(240)) + slideInVertically(tween(240)) { it / 16 } togetherWith
-                    fadeOut(tween(180))
+                fadeIn(tween(240)) + slideInVertically(tween(240)) { it / 16 } togetherWith fadeOut(tween(180))
             },
             label = "home_tab_anim",
             modifier = Modifier.fillMaxSize().padding(padding)
@@ -203,131 +191,100 @@ fun HomeScreen(
                             .padding(horizontal = 20.dp, vertical = 16.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
-                        // Top Brand Header
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column {
-                                Text("SwiftCut", color = TextPrimary, fontSize = 28.sp, fontWeight = FontWeight.ExtraBold)
-                                Text("Offline Pro Video Studio", color = TextSecondary, fontSize = 13.sp)
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(AccentCyan.copy(alpha = 0.14f))
-                                    .border(1.dp, AccentCyan.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
-                                    .padding(horizontal = 10.dp, vertical = 5.dp)
-                            ) {
-                                Text("v1.0.04", color = AccentCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                            }
+                        Column {
+                            Text("SwiftCut", color = TextPrimary, fontSize = 28.sp, fontWeight = FontWeight.ExtraBold)
+                            Text("Video Editor", color = TextSecondary, fontSize = 13.sp)
                         }
 
-                        Spacer(Modifier.height(2.dp))
-
-                        // Hero Card 1: NEW PROJECT (Vibrant Cyan-Midnight Glass Card)
+                        // Single Unified Hero Card: NEW PROJECT (Rose-Obsidian Gradient)
                         AnimatedVisibility(
                             visible = visible,
-                            enter = fadeIn(tween(320)) + slideInVertically(tween(320)) { 40 }
+                            enter = fadeIn(tween(320)) + slideInVertically(tween(320)) { 36 }
                         ) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(26.dp))
+                                    .clip(RoundedCornerShape(28.dp))
                                     .background(
-                                        Brush.linearGradient(
-                                            colors = listOf(Color(0xFF0E2936), Color(0xFF141522))
-                                        )
+                                        Brush.linearGradient(colors = listOf(Color(0xFF28121E), Color(0xFF141118)))
                                     )
                                     .border(
                                         width = 1.dp,
-                                        brush = Brush.linearGradient(listOf(AccentCyan.copy(alpha = 0.55f), Color.White.copy(alpha = 0.08f))),
-                                        shape = RoundedCornerShape(26.dp)
+                                        brush = Brush.linearGradient(listOf(AccentCyan.copy(alpha = 0.45f), Color.White.copy(alpha = 0.08f))),
+                                        shape = RoundedCornerShape(28.dp)
                                     )
                                     .bounceClick(0.96f) {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         onNewProject()
                                     }
-                                    .padding(24.dp)
+                                    .padding(26.dp)
                             ) {
-                                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                                Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
                                     Box(
                                         modifier = Modifier
-                                            .size(58.dp)
+                                            .size(62.dp)
                                             .clip(CircleShape)
-                                            .background(Brush.linearGradient(listOf(AccentCyan, Color(0xFF3B82F6)))),
+                                            .background(AccentCyan),
                                         contentAlignment = Alignment.Center
                                     ) {
-                                        Icon(Icons.Default.Add, contentDescription = null, tint = Color.Black, modifier = Modifier.size(32.dp))
+                                        Icon(Icons.Default.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(34.dp))
                                     }
                                     Column {
-                                        Text("NEW PROJECT", color = TextPrimary, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 0.5.sp)
+                                        Text("NEW PROJECT", color = TextPrimary, fontSize = 26.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 0.5.sp)
                                         Spacer(Modifier.height(4.dp))
-                                        Text("Multi-track timeline, GIFs, blur canvas & lossless cut.", color = TextSecondary, fontSize = 13.sp)
+                                        Text("Your next 10-hr instant edit starts right here.", color = TextSecondary, fontSize = 13.sp)
                                     }
                                 }
                             }
                         }
 
-                        // Hero Card 2: FAST 10-HR MODE (Electric Amber-Plum Gradient)
-                        AnimatedVisibility(
-                            visible = visible,
-                            enter = fadeIn(tween(420, delayMillis = 80)) + slideInVertically(tween(420, delayMillis = 80)) { 45 }
-                        ) {
-                            Box(
+                        // Resume Active Session card (shown only if media is already loaded)
+                        if (state.visualClip != null || state.audioClip != null) {
+                            Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(24.dp))
-                                    .background(
-                                        Brush.linearGradient(
-                                            colors = listOf(Color(0xFF28192A), Color(0xFF171320))
-                                        )
-                                    )
-                                    .border(
-                                        width = 1.dp,
-                                        brush = Brush.linearGradient(listOf(TrackAudioAmber.copy(alpha = 0.45f), Color.White.copy(alpha = 0.08f))),
-                                        shape = RoundedCornerShape(24.dp)
-                                    )
-                                    .bounceClick(0.96f) {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        onFast10HrMode()
-                                    }
-                                    .padding(22.dp)
+                                    .clip(RoundedCornerShape(22.dp))
+                                    .background(EditorCard)
+                                    .border(1.dp, AccentCyan.copy(alpha = 0.35f), RoundedCornerShape(22.dp))
+                                    .bounceClick(0.96f) { onResumeProject() }
+                                    .padding(18.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Icon(Icons.Default.Bolt, contentDescription = null, tint = TrackAudioAmber, modifier = Modifier.size(22.dp))
-                                            Spacer(Modifier.width(4.dp))
-                                            Text("Fast 10-Hr Mode", color = TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold)
-                                        }
-                                        Spacer(Modifier.height(6.dp))
-                                        Text("1 Image + Long Audio -> 10-Hr MP4 in seconds via stream copy.", color = TextSecondary, fontSize = 12.sp)
+                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                    Box(
+                                        modifier = Modifier.size(44.dp).clip(CircleShape).background(AccentCyan.copy(alpha = 0.16f)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = AccentCyan, modifier = Modifier.size(24.dp))
                                     }
-                                    Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, tint = TrackAudioAmber, modifier = Modifier.size(22.dp))
+                                    Spacer(Modifier.width(12.dp))
+                                    Column {
+                                        Text("Resume Current Edit", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                        Text(
+                                            state.audioClip?.displayName ?: state.visualClip?.displayName ?: "Active workspace",
+                                            color = TextSecondary,
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
+                                Icon(Icons.Default.ChevronRight, contentDescription = null, tint = AccentCyan)
                             }
                         }
 
-                        // 2-Column Bento Cards: Batch Factory + Templates
+                        // 2-Column Clean Bento Cards: Batch Queue + Templates
                         AnimatedVisibility(
                             visible = visible,
-                            enter = fadeIn(tween(500, delayMillis = 150)) + slideInVertically(tween(500, delayMillis = 150)) { 50 }
+                            enter = fadeIn(tween(420, delayMillis = 90)) + slideInVertically(tween(420, delayMillis = 90)) { 40 }
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(14.dp)
-                            ) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                                 BentoActionCard(
                                     title = "Batch Queue",
                                     subtitle = if (state.batchQueue.isNotEmpty()) "${state.batchQueue.size} queued" else "Multi-episode",
                                     icon = Icons.Default.QueueMusic,
-                                    accent = TrackTextPurple,
+                                    accent = AccentCyan,
                                     onClick = {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         onOpenBatchMode()
@@ -335,10 +292,10 @@ fun HomeScreen(
                                     modifier = Modifier.weight(1f)
                                 )
                                 BentoActionCard(
-                                    title = "Templates",
+                                    title = "Open Template",
                                     subtitle = "${state.savedTemplates.size} saved",
-                                    icon = Icons.Default.Bookmarks,
-                                    accent = Color(0xFF10B981),
+                                    icon = Icons.Default.Folder,
+                                    accent = AccentCyan,
                                     onClick = {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         activeTab = HomeTab.TEMPLATES
@@ -348,23 +305,19 @@ fun HomeScreen(
                             }
                         }
 
-                        Spacer(Modifier.height(8.dp))
+                        Spacer(Modifier.height(10.dp))
                         Text(
-                            text = "100% offline • zero watermark • instant stream-copy",
-                            color = TextSecondary.copy(alpha = 0.5f),
-                            fontSize = 11.sp,
+                            text = "offline • fast stream-copy • watermark-free",
+                            color = TextSecondary.copy(alpha = 0.55f),
+                            fontSize = 12.sp,
                             modifier = Modifier.align(Alignment.CenterHorizontally)
                         )
                     }
                 }
 
-
                 HomeTab.EXPORTS -> {
                     Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
-                            .padding(20.dp),
+                        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -378,14 +331,14 @@ fun HomeScreen(
                         }
                         if (state.recentExports.isEmpty()) {
                             Box(
-                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(EditorCard).padding(28.dp),
+                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(EditorCard).padding(28.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                     Icon(Icons.Default.VideoLibrary, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(36.dp))
                                     Spacer(Modifier.height(8.dp))
                                     Text("No exported videos yet", color = TextPrimary, fontWeight = FontWeight.SemiBold)
-                                    Text("Export your first 10-hr video to see it here!", color = TextSecondary, fontSize = 12.sp)
+                                    Text("Export your first video to see it here.", color = TextSecondary, fontSize = 12.sp)
                                 }
                             }
                         } else {
@@ -394,34 +347,19 @@ fun HomeScreen(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(16.dp))
+                                        .clip(RoundedCornerShape(18.dp))
                                         .background(EditorCard)
-                                        .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(16.dp))
+                                        .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(18.dp))
                                         .padding(12.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
                                     Box(
-                                        modifier = Modifier
-                                            .width(68.dp)
-                                            .height(44.dp)
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(Color.Black),
+                                        modifier = Modifier.width(68.dp).height(44.dp).clip(RoundedCornerShape(10.dp)).background(Color.Black),
                                         contentAlignment = Alignment.Center
                                     ) {
-                                        AsyncImage(
-                                            model = vid.contentUri,
-                                            contentDescription = vid.displayName,
-                                            contentScale = ContentScale.Crop,
-                                            modifier = Modifier.fillMaxSize()
-                                        )
-                                        Box(
-                                            modifier = Modifier
-                                                .size(22.dp)
-                                                .clip(CircleShape)
-                                                .background(Color.Black.copy(alpha = 0.55f)),
-                                            contentAlignment = Alignment.Center
-                                        ) {
+                                        AsyncImage(model = vid.contentUri, contentDescription = vid.displayName, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                                        Box(modifier = Modifier.size(22.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.6f)), contentAlignment = Alignment.Center) {
                                             Icon(Icons.Default.PlayArrow, contentDescription = null, tint = AccentCyan, modifier = Modifier.size(14.dp))
                                         }
                                     }
@@ -436,7 +374,7 @@ fun HomeScreen(
                                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                         }
                                         runCatching { context.startActivity(Intent.createChooser(share, "Share Video")) }
-                                    }) { Icon(Icons.Default.Share, contentDescription = "Share", tint = TrackAudioAmber, modifier = Modifier.size(19.dp)) }
+                                    }) { Icon(Icons.Default.Share, contentDescription = "Share", tint = TextPrimary, modifier = Modifier.size(19.dp)) }
                                     IconButton(onClick = {
                                         val view = Intent(Intent.ACTION_VIEW).apply {
                                             setDataAndType(vid.contentUri, "video/*")
@@ -452,21 +390,14 @@ fun HomeScreen(
 
                 HomeTab.TEMPLATES -> {
                     Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
-                            .padding(20.dp),
+                        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Text("Saved Templates", color = TextPrimary, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold)
                         Text("Load any saved Cover + GIF + Text + Filter setup in 1 tap.", color = TextSecondary, fontSize = 12.sp)
                         if (state.savedTemplates.isEmpty()) {
                             Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(20.dp))
-                                    .background(EditorCard)
-                                    .padding(28.dp),
+                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(EditorCard).padding(28.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -494,7 +425,7 @@ fun HomeScreen(
                                         Text("${tpl.stickers.size} stickers • ${tpl.textLayers.size} texts • ${tpl.aspectRatioName}", color = TextSecondary, fontSize = 12.sp)
                                     }
                                     IconButton(onClick = { onDeleteTemplate(tpl.id) }) {
-                                        Icon(Icons.Default.Delete, contentDescription = "Delete", tint = Color(0xFFFB7185))
+                                        Icon(Icons.Default.Delete, contentDescription = "Delete", tint = AccentCyan)
                                     }
                                 }
                             }
@@ -504,62 +435,86 @@ fun HomeScreen(
 
                 HomeTab.SETTINGS -> {
                     Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
-                            .padding(20.dp),
+                        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
-                        Text("Studio Settings", color = TextPrimary, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold)
+                        Text("Settings", color = TextPrimary, fontSize = 26.sp, fontWeight = FontWeight.ExtraBold)
 
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(20.dp))
+                                .clip(RoundedCornerShape(22.dp))
                                 .background(EditorCard)
-                                .border(1.dp, Color.White.copy(alpha = 0.07f), RoundedCornerShape(20.dp))
+                                .border(1.dp, Color.White.copy(alpha = 0.07f), RoundedCornerShape(22.dp))
                                 .padding(18.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
-                            Text("Default Export Resolution", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                            Text("General", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                            SettingInfoRow("Video Export Folder", "Default (Movies/SwiftCut)")
+                            HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
+                            SettingInfoRow("Thumbnail Export Folder", "Default (Pictures/SwiftCut)")
+                            HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
+                            Text("Default Export Resolution", color = TextPrimary, fontWeight = FontWeight.Medium, fontSize = 14.sp)
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 ExportResolution.entries.forEach { res ->
-                                    FilterChip(
-                                        selected = state.exportSettings.resolution == res,
-                                        onClick = { onSetDefaultResolution(res) },
-                                        label = { Text(res.label) }
-                                    )
+                                    FilterChip(selected = state.exportSettings.resolution == res, onClick = { onSetDefaultResolution(res) }, label = { Text(res.label) })
                                 }
                             }
-                            Text("Default Output Container", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                            Text("Default Output Container", color = TextPrimary, fontWeight = FontWeight.Medium, fontSize = 14.sp)
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 OutputContainer.entries.forEach { c ->
-                                    FilterChip(
-                                        selected = state.exportSettings.container == c,
-                                        onClick = { onSetDefaultContainer(c) },
-                                        label = { Text(c.ext.uppercase()) }
-                                    )
+                                    FilterChip(selected = state.exportSettings.container == c, onClick = { onSetDefaultContainer(c) }, label = { Text(c.ext.uppercase()) })
                                 }
                             }
                         }
 
+                        // About Card (LibreCuts-inspired clean centered hero)
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(20.dp))
-                                .background(EditorCard)
-                                .border(1.dp, Color.White.copy(alpha = 0.07f), RoundedCornerShape(20.dp))
-                                .padding(18.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                .clip(RoundedCornerShape(24.dp))
+                                .background(Brush.linearGradient(listOf(Color(0xFF23111B), EditorCard)))
+                                .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(24.dp))
+                                .padding(22.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text("About SwiftCut", color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                            Text("Version 1.0.04 Pro • arm64-v8a • 16KB Ready", color = TextPrimary, fontSize = 13.sp)
-                            Text("Built for ultra-fast 10-hour audiobook & video exports using zero-reencode stream-copy muxing.", color = TextSecondary, fontSize = 12.sp)
+                            Box(
+                                modifier = Modifier.size(56.dp).clip(RoundedCornerShape(16.dp)).background(AccentCyan),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Color.White, modifier = Modifier.size(34.dp))
+                            }
+                            Text("SwiftCut", color = TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 20.sp)
+                            Text(
+                                "v1.0.05",
+                                color = AccentCyan,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color.Black.copy(alpha = 0.45f))
+                                    .border(1.dp, AccentCyan.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+                                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                            )
+                            Text(
+                                "Privacy-friendly, offline 10-hour instant video studio for Android. Export watermark-free videos locally.",
+                                color = TextSecondary,
+                                fontSize = 12.sp
+                            )
                         }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SettingInfoRow(title: String, subtitle: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(title, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+        Text(subtitle, color = TextSecondary, fontSize = 12.sp)
     }
 }
 
@@ -574,25 +529,22 @@ private fun BentoActionCard(
 ) {
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(22.dp))
+            .clip(RoundedCornerShape(24.dp))
             .background(EditorCard)
-            .border(1.dp, accent.copy(alpha = 0.30f), RoundedCornerShape(22.dp))
+            .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(24.dp))
             .bounceClick(0.95f, onClick)
             .padding(18.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Box(
-            modifier = Modifier
-                .size(42.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(accent.copy(alpha = 0.16f)),
+            modifier = Modifier.size(46.dp).clip(CircleShape).background(accent),
             contentAlignment = Alignment.Center
         ) {
-            Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(22.dp))
+            Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))
         }
         Column {
             Text(title, color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-            Text(subtitle, color = TextSecondary, fontSize = 11.sp)
+            Text(subtitle, color = TextSecondary, fontSize = 12.sp)
         }
     }
 }

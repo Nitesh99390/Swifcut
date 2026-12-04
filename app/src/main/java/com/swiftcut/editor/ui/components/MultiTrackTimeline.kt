@@ -19,6 +19,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material3.Icon
 import androidx.compose.ui.unit.sp
 import com.swiftcut.editor.model.EditorUiState
 import com.swiftcut.editor.ui.theme.*
@@ -30,6 +34,7 @@ import kotlin.math.sin
 fun MultiTrackTimeline(
     state: EditorUiState,
     onSeek: (Long) -> Unit,
+    onQuickAddClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val totalMs = state.totalDurationMs.coerceAtLeast(10_000L)
@@ -157,13 +162,30 @@ fun MultiTrackTimeline(
                 )
             }
 
-            // Crisp Glowing Playhead
+            // LibreCuts-style Rose-Pink Playhead Pill Cap + Vertical Line
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val x = size.width * playheadFraction
-                drawLine(AccentCyan.copy(alpha = 0.25f), Offset(x, 0f), Offset(x, size.height), strokeWidth = 11f)
-                drawLine(AccentCyan, Offset(x, 0f), Offset(x, size.height), strokeWidth = 4f)
-                drawCircle(Color.White, radius = 6f, center = Offset(x, 6f))
-                drawCircle(AccentCyan, radius = 9f, center = Offset(x, 6f), alpha = 0.45f)
+                drawLine(AccentCyan, Offset(x, 0f), Offset(x, size.height), strokeWidth = 4.5f)
+                drawRoundRect(
+                    color = AccentCyan,
+                    topLeft = Offset((x - 10f).coerceIn(0f, size.width - 20f), 0f),
+                    size = Size(20f, 34f),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(8f, 8f)
+                )
+            }
+
+            // Floating Circular Pink '+' Button on right edge
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 6.dp)
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(AccentCyan)
+                    .bounceClick(0.9f, onQuickAddClick),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Default.Add, contentDescription = "Add Media", tint = Color.White, modifier = Modifier.size(24.dp))
             }
         }
     }

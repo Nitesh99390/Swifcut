@@ -5,10 +5,12 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
-val AmoledBlack = Color(0xFF0A0A0D)
-val EditorSurface = Color(0xFF14141A)
-val EditorCard = Color(0xFF1C1C24)
-val AccentCyan = Color(0xFF22D3EE)
+val AmoledBlack = Color(0xFF09090D)
+val EditorSurface = Color(0xFF13131A)
+val EditorCard = Color(0xFF1A1A23)
+val AccentCyan = Color(0xFFFF2E63)        // Signature Rose-Pink Pro Accent (kept symbol name for clean compatibility)
+val AccentPinkMuted = Color(0xFF5A172B)   // Disabled / subtle rose pill
+val AccentCyanGlow = Color(0xFFFF5C8A)
 val TrackAudioAmber = Color(0xFFF59E0B)
 val TrackTextPurple = Color(0xFFA855F7)
 val TrackVisualBlue = Color(0xFF3B82F6)
@@ -20,7 +22,7 @@ private val DarkColorScheme = darkColorScheme(
     background = AmoledBlack,
     surface = EditorSurface,
     surfaceVariant = EditorCard,
-    onPrimary = Color.Black,
+    onPrimary = Color.White,
     onBackground = TextPrimary,
     onSurface = TextPrimary,
     onSurfaceVariant = TextSecondary

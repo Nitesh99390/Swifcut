@@ -106,7 +106,7 @@ fun SwiftCutAppRoot(vm: EditorViewModel = viewModel()) {
                         openBatchOnEnter = false
                         inEditor = true
                     },
-                    onFast10HrMode = {
+                    onResumeProject = {
                         openBatchOnEnter = false
                         inEditor = true
                     },
@@ -152,6 +152,7 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
 
     var showBatchSheet by remember { mutableStateOf(initialOpenBatch) }
     var showChaptersSheet by remember { mutableStateOf(false) }
+    var isFullscreen by remember { mutableStateOf(false) }
     var showTemplatesSheet by remember { mutableStateOf(false) }
     var showAudioStudioSheet by remember { mutableStateOf(false) }
     var showStickerSheet by remember { mutableStateOf(false) }
@@ -272,52 +273,44 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = AmoledBlack),
                 navigationIcon = {
                     IconButton(onClick = onBackHome) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Home", tint = TextPrimary, modifier = Modifier.size(21.dp))
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Home", tint = TextPrimary, modifier = Modifier.size(24.dp))
                     }
                 },
-                title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("SwiftCut", fontWeight = FontWeight.ExtraBold, color = TextPrimary, fontSize = 17.sp)
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            state.exportSettings.aspectRatio.label,
-                            color = AccentCyan,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(4.dp))
-                                .background(AccentCyan.copy(alpha = 0.15f))
-                                .clickable { showCanvasSheet = true }
-                                .padding(horizontal = 6.dp, vertical = 2.dp)
-                        )
-                    }
-                },
+                title = {},
                 actions = {
                     IconButton(onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); vm.undo() }, enabled = state.canUndo) {
-                        Icon(Icons.Default.Undo, contentDescription = "Undo", tint = if (state.canUndo) TextPrimary else TextSecondary.copy(alpha = 0.35f), modifier = Modifier.size(20.dp))
+                        Icon(Icons.Default.Undo, contentDescription = "Undo", tint = if (state.canUndo) TextPrimary else TextSecondary.copy(alpha = 0.35f), modifier = Modifier.size(22.dp))
                     }
                     IconButton(onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); vm.redo() }, enabled = state.canRedo) {
-                        Icon(Icons.Default.Redo, contentDescription = "Redo", tint = if (state.canRedo) TextPrimary else TextSecondary.copy(alpha = 0.35f), modifier = Modifier.size(20.dp))
+                        Icon(Icons.Default.Redo, contentDescription = "Redo", tint = if (state.canRedo) TextPrimary else TextSecondary.copy(alpha = 0.35f), modifier = Modifier.size(22.dp))
                     }
-                    IconButton(onClick = { showBatchSheet = true }) {
-                        Icon(Icons.Default.QueueMusic, contentDescription = "Batch Queue", tint = if (state.batchQueue.isNotEmpty()) TrackAudioAmber else TextPrimary, modifier = Modifier.size(21.dp))
-                    }
-                    Box(
+                    Spacer(Modifier.width(4.dp))
+                    val canExportNow = state.visualClip != null
+                    Row(
                         modifier = Modifier
-                            .padding(end = 10.dp)
-                            .clip(RoundedCornerShape(20.dp))
-                            .background(Brush.horizontalGradient(listOf(AccentCyan, Color(0xFF38BDF8))))
-                            .bounceClick(0.92f) {
+                            .padding(end = 12.dp)
+                            .clip(RoundedCornerShape(22.dp))
+                            .background(if (canExportNow) AccentCyan else AccentPinkMuted)
+                            .bounceClick(0.93f) {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 showExportSheet = true
                             }
-                            .padding(horizontal = 14.dp, vertical = 7.dp)
+                            .padding(horizontal = 18.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.Bolt, contentDescription = null, tint = Color.Black, modifier = Modifier.size(15.dp))
-                            Spacer(Modifier.width(3.dp))
-                            Text("Export", color = Color.Black, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
-                        }
+                        Text(
+                            "Export",
+                            color = if (canExportNow) Color.White else Color.White.copy(alpha = 0.55f),
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp
+                        )
+                        Icon(
+                            Icons.Default.KeyboardArrowDown,
+                            contentDescription = null,
+                            tint = if (canExportNow) Color.White else Color.White.copy(alpha = 0.55f),
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
                 }
             )
@@ -345,83 +338,100 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     vm.deleteSelectedLayer()
                 },
+                isFullscreen = isFullscreen,
+                onToggleFullscreen = { isFullscreen = !isFullscreen },
                 modifier = Modifier.weight(1f)
             )
 
-            Row(
-                modifier = Modifier.fillMaxWidth().background(AmoledBlack).padding(horizontal = 16.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text("${formatTimecode(state.playheadMs)} / ${formatTimecode(state.totalDurationMs)}", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = {
-                        val t = (state.playheadMs - 10_000L).coerceAtLeast(0L)
-                        vm.updatePlayhead(t)
-                        exoPlayer.seekTo(t)
-                    }, modifier = Modifier.size(34.dp)) {
-                        Icon(Icons.Default.Replay10, contentDescription = "-10s", tint = TextSecondary, modifier = Modifier.size(20.dp))
-                    }
-                    IconButton(onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        val nextPlay = !state.isPlaying
-                        vm.setPlaying(nextPlay)
-                        if (nextPlay) exoPlayer.play() else exoPlayer.pause()
-                    }) {
-                        Icon(
-                            imageVector = if (state.isPlaying) Icons.Default.PauseCircle else Icons.Default.PlayCircle,
-                            contentDescription = "Play/Pause",
-                            tint = AccentCyan,
-                            modifier = Modifier.size(38.dp)
-                        )
-                    }
-                    IconButton(onClick = {
-                        val t = (state.playheadMs + 10_000L).coerceAtMost(state.totalDurationMs)
-                        vm.updatePlayhead(t)
-                        exoPlayer.seekTo(t)
-                    }, modifier = Modifier.size(34.dp)) {
-                        Icon(Icons.Default.Forward10, contentDescription = "+10s", tint = TextSecondary, modifier = Modifier.size(20.dp))
-                    }
-                }
-                Text(
-                    text = if (state.needsAudioProcessing) "Mix + Copy" else "Fast Copy",
-                    color = AccentCyan,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(AccentCyan.copy(alpha = 0.12f))
-                        .border(1.dp, AccentCyan.copy(alpha = 0.3f), RoundedCornerShape(10.dp))
-                        .padding(horizontal = 8.dp, vertical = 3.dp)
-                )
-            }
-
-            MultiTrackTimeline(
-                state = state,
-                onSeek = { ms -> vm.updatePlayhead(ms); exoPlayer.seekTo(ms) }
-            )
-
+            // LibreCuts-Style Clean Transport Control Strip
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(AmoledBlack)
-                    .horizontalScroll(rememberScrollState())
-                    .padding(vertical = 8.dp, horizontal = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    .background(EditorSurface)
+                    .padding(horizontal = 18.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                DockButton(Icons.Default.PermMedia, "Media") { showMediaChoiceDialog = true }
-                DockButton(Icons.Default.LibraryMusic, "Audio") { audioPicker.launch(arrayOf("audio/*")) }
-                DockButton(Icons.Default.PlaylistAdd, if (state.chapterQueue.isNotEmpty()) "Join (${state.chapterQueue.size})" else "Join Audio") { showChaptersSheet = true }
-                DockButton(Icons.Default.PhotoCamera, "Thumb") { vm.exportThumbnailSnapshot() }
-                DockButton(Icons.Default.QueueMusic, if (state.batchQueue.isNotEmpty()) "Batch (${state.batchQueue.size})" else "Batch") { showBatchSheet = true }
-                DockButton(Icons.Default.GraphicEq, "Studio") { showAudioStudioSheet = true }
-                DockButton(Icons.Default.AutoAwesome, if (state.stickers.isNotEmpty()) "GIF (${state.stickers.size})" else "GIF/Sticker") { showStickerSheet = true }
-                DockButton(Icons.Default.Title, if (state.textLayers.isNotEmpty()) "Text (${state.textLayers.size})" else "Text") { showTextSheet = true }
-                DockButton(Icons.Default.ColorLens, "Filter") { showFilterSheet = true }
-                DockButton(Icons.Default.AspectRatio, "Canvas") { showCanvasSheet = true }
-                DockButton(Icons.Default.ContentCut, "Trim") { showTrimSheet = true }
-                DockButton(Icons.Default.Bookmarks, "Templates") { showTemplatesSheet = true }
+                // Left: Jump to start + -10s
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    IconButton(onClick = { vm.updatePlayhead(0L); exoPlayer.seekTo(0L) }, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Default.SkipPrevious, contentDescription = "Start", tint = TextPrimary, modifier = Modifier.size(22.dp))
+                    }
+                    IconButton(onClick = {
+                        val t = (state.playheadMs - 10_000L).coerceAtLeast(0L)
+                        vm.updatePlayhead(t); exoPlayer.seekTo(t)
+                    }, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Default.Replay10, contentDescription = "-10s", tint = TextSecondary, modifier = Modifier.size(20.dp))
+                    }
+                }
+
+                // Center: Big Vibrant Circular Rose-Pink Play/Pause Button!
+                Box(
+                    modifier = Modifier
+                        .size(50.dp)
+                        .clip(CircleShape)
+                        .background(AccentCyan)
+                        .bounceClick(0.90f) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            val nextPlay = !state.isPlaying
+                            vm.setPlaying(nextPlay)
+                            if (nextPlay) exoPlayer.play() else exoPlayer.pause()
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (state.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = "Play/Pause",
+                        tint = Color.White,
+                        modifier = Modifier.size(28.dp)
+                    )
+                }
+
+                // Right: Snapshot Camera + Audio Studio + Aspect Ratio quick icons
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    IconButton(onClick = { vm.exportThumbnailSnapshot() }, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Default.PhotoCamera, contentDescription = "Snapshot", tint = TextPrimary, modifier = Modifier.size(21.dp))
+                    }
+                    IconButton(onClick = { showAudioStudioSheet = true }, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Default.VolumeUp, contentDescription = "Audio Studio", tint = TextPrimary, modifier = Modifier.size(21.dp))
+                    }
+                }
+            }
+
+            if (!isFullscreen) {
+                MultiTrackTimeline(
+                    state = state,
+                    onSeek = { ms -> vm.updatePlayhead(ms); exoPlayer.seekTo(ms) },
+                    onQuickAddClick = { showMediaChoiceDialog = true }
+                )
+
+                // LibreCuts-Style Rounded Bottom Tool Dock Container
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp))
+                        .background(Color(0xFF0E0E14))
+                        .border(1.dp, Color.White.copy(alpha = 0.06f), RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp))
+                        .padding(vertical = 12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        DockButton(Icons.Default.Title, if (state.textLayers.isNotEmpty()) "Text (${state.textLayers.size})" else "Text") { showTextSheet = true }
+                        DockButton(Icons.Default.Layers, if (state.stickers.isNotEmpty()) "Overlay (${state.stickers.size})" else "Overlay") { showStickerSheet = true }
+                        DockButton(Icons.Default.MusicNote, "Audio") { audioPicker.launch(arrayOf("audio/*")) }
+                        DockButton(Icons.Default.AspectRatio, "Canvas") { showCanvasSheet = true }
+                        DockButton(Icons.Default.ColorLens, "Filter") { showFilterSheet = true }
+                        DockButton(Icons.Default.ContentCut, "Trim") { showTrimSheet = true }
+                        DockButton(Icons.Default.PlaylistAdd, if (state.chapterQueue.isNotEmpty()) "Join (${state.chapterQueue.size})" else "Join") { showChaptersSheet = true }
+                        DockButton(Icons.Default.QueueMusic, if (state.batchQueue.isNotEmpty()) "Batch (${state.batchQueue.size})" else "Batch") { showBatchSheet = true }
+                        DockButton(Icons.Default.Bookmarks, "Templates") { showTemplatesSheet = true }
+                    }
+                }
             }
         }
     }
@@ -435,7 +445,7 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
                     Text("Chapter Joiner (${state.chapterQueue.size})", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                     Button(
                         onClick = { chapterAudioPicker.launch(arrayOf("audio/*")) },
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.Black)
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.White)
                     ) {
                         Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
@@ -485,7 +495,7 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
                         ) { Text("Copy Timestamps", fontSize = 11.sp) }
                         Button(
                             onClick = { showChaptersSheet = false; vm.startMergedChaptersExport() },
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.Black),
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.White),
                             modifier = Modifier.weight(1.2f)
                         ) { Text("Merge & Export", fontWeight = FontWeight.Bold, fontSize = 12.sp) }
                     }
@@ -503,7 +513,7 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
                     Text("Batch Queue (${state.batchQueue.size})", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                     Button(
                         onClick = { batchAudioPicker.launch(arrayOf("audio/*")) },
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.Black)
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.White)
                     ) {
                         Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
@@ -539,7 +549,7 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
                         OutlinedButton(onClick = { vm.clearBatchQueue() }, modifier = Modifier.weight(1f)) { Text("Clear All") }
                         Button(
                             onClick = { showBatchSheet = false; vm.startBatchExport() },
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.Black),
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.White),
                             modifier = Modifier.weight(1.4f)
                         ) { Text("Export All (${state.batchQueue.size})", fontWeight = FontWeight.Bold) }
                     }
@@ -571,7 +581,7 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(value = templateName, onValueChange = { templateName = it }, placeholder = { Text("Template name (e.g. Audiobook 16:9)") }, singleLine = true, modifier = Modifier.weight(1f))
-                    Button(onClick = { vm.saveCurrentAsTemplate(templateName); templateName = "" }, colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.Black)) {
+                    Button(onClick = { vm.saveCurrentAsTemplate(templateName); templateName = "" }, colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.White)) {
                         Text("Save", fontWeight = FontWeight.Bold)
                     }
                 }
@@ -629,7 +639,7 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
                     Text("BGM Loop Volume: ${(bgmVol * 100).toInt()}%", color = TextSecondary, fontSize = 12.sp)
                     Slider(value = bgmVol, onValueChange = { bgmVol = it }, valueRange = 0.05f..0.50f)
                 }
-                Button(onClick = { vm.updateAudioStudio(mainVol, fadeIn.toInt(), fadeOut.toInt(), bgmVol); showAudioStudioSheet = false }, colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.Black), modifier = Modifier.fillMaxWidth()) {
+                Button(onClick = { vm.updateAudioStudio(mainVol, fadeIn.toInt(), fadeOut.toInt(), bgmVol); showAudioStudioSheet = false }, colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.White), modifier = Modifier.fillMaxWidth()) {
                     Text("Apply Audio Studio", fontWeight = FontWeight.Bold)
                 }
                 Spacer(Modifier.height(12.dp))
@@ -644,7 +654,7 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
             Column(modifier = Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("GIF & PNG Stickers", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                    Button(onClick = { stickerPicker.launch(arrayOf("image/gif", "image/png", "image/webp", "image/*")) }, colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.Black)) {
+                    Button(onClick = { stickerPicker.launch(arrayOf("image/gif", "image/png", "image/webp", "image/*")) }, colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.White)) {
                         Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Add GIF/PNG", fontWeight = FontWeight.Bold, fontSize = 12.sp)
@@ -767,7 +777,7 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
                     if (editingId != null) {
                         OutlinedButton(onClick = { vm.removeTextLayer(editingId!!); showTextSheet = false }, modifier = Modifier.weight(1f)) { Text("Delete", color = Color(0xFFFB7185)) }
                     }
-                    Button(onClick = { vm.addOrUpdateTextLayer(editingId, textInput, fontSize.toInt(), selectedColor, showPill); showTextSheet = false }, colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.Black), modifier = Modifier.weight(1f)) {
+                    Button(onClick = { vm.addOrUpdateTextLayer(editingId, textInput, fontSize.toInt(), selectedColor, showPill); showTextSheet = false }, colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.White), modifier = Modifier.weight(1f)) {
                         Text(if (editingId != null) "Update Text" else "Add Text", fontWeight = FontWeight.Bold)
                     }
                 }
@@ -792,7 +802,7 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
                 }
                 RangeSlider(value = sliderRange, onValueChange = { sliderRange = it }, valueRange = 0f..maxDur.toFloat())
                 Text("Final Duration: ${formatTimecode((sliderRange.endInclusive - sliderRange.start).toLong())}", color = TextSecondary, fontSize = 12.sp)
-                Button(onClick = { vm.updateTrimRange(sliderRange.start.toLong(), sliderRange.endInclusive.toLong()); showTrimSheet = false }, colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.Black), modifier = Modifier.fillMaxWidth()) {
+                Button(onClick = { vm.updateTrimRange(sliderRange.start.toLong(), sliderRange.endInclusive.toLong()); showTrimSheet = false }, colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.White), modifier = Modifier.fillMaxWidth()) {
                     Text("Apply Trim", fontWeight = FontWeight.Bold)
                 }
                 Spacer(Modifier.height(12.dp))
@@ -824,7 +834,7 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
                         FilterChip(selected = state.exportSettings.resolution == res, onClick = { vm.updateExportSettings { it.copy(resolution = res) } }, label = { Text(res.label) })
                     }
                 }
-                Button(onClick = { showExportSheet = false; vm.startExport() }, colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.Black), modifier = Modifier.fillMaxWidth().height(48.dp)) {
+                Button(onClick = { showExportSheet = false; vm.startExport() }, colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.White), modifier = Modifier.fillMaxWidth().height(48.dp)) {
                     Text("Start Instant Export", fontWeight = FontWeight.Bold)
                 }
                 Spacer(Modifier.height(16.dp))
@@ -844,16 +854,18 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
 private fun DockButton(icon: ImageVector, label: String, onClick: () -> Unit) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier
-            .widthIn(min = 64.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .background(Color(0xFF15151E))
-            .border(1.dp, Color.White.copy(alpha = 0.07f), RoundedCornerShape(14.dp))
-            .bounceClick(0.91f, onClick)
-            .padding(horizontal = 10.dp, vertical = 8.dp)
+        modifier = Modifier.bounceClick(0.90f, onClick)
     ) {
-        Icon(icon, contentDescription = label, tint = TextPrimary, modifier = Modifier.size(20.dp))
-        Spacer(Modifier.height(4.dp))
-        Text(label, color = TextSecondary, fontSize = 10.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0xFF1A1A23)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(icon, contentDescription = label, tint = TextPrimary.copy(alpha = 0.90f), modifier = Modifier.size(22.dp))
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(label, color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
     }
 }
