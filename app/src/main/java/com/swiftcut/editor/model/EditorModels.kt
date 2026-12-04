@@ -67,7 +67,8 @@ data class StickerOverlay(
     val normalizedX: Float = 0.82f,
     val normalizedY: Float = 0.18f,
     val widthFraction: Float = 0.24f,
-    val opacity: Float = 1.0f
+    val opacity: Float = 1.0f,
+    val rotationDeg: Float = 0f
 )
 
 data class TextOverlay(
@@ -90,6 +91,15 @@ data class BatchAudioItem(
     val durationMs: Long
 )
 
+data class ExportedVideoItem(
+    val id: Long,
+    val contentUri: Uri,
+    val displayName: String,
+    val durationMs: Long,
+    val sizeBytes: Long,
+    val dateAddedSec: Long
+)
+
 enum class OutputContainer(val ext: String, val label: String) {
     MP4("mp4", "MP4"),
     MKV("mkv", "MKV (Zero-Copy MP3/Opus)")
@@ -107,7 +117,8 @@ data class ExportSettings(
     val aspectRatio: AspectRatioPreset = AspectRatioPreset.LANDSCAPE_16_9,
     val backgroundStyle: CanvasBackgroundStyle = CanvasBackgroundStyle.BLUR,
     val colorFilter: ColorFilterPreset = ColorFilterPreset.NONE,
-    val animatedNeonBar: Boolean = false
+    val animatedNeonBar: Boolean = false,
+    val neonFrameBorder: Boolean = false
 ) {
     val targetWidth: Int
         get() = if (resolution == ExportResolution.FHD_1080) aspectRatio.w1080 else aspectRatio.w720
@@ -133,7 +144,8 @@ data class SavedTemplate(
     val colorFilterName: String = ColorFilterPreset.NONE.name,
     val resolutionName: String = ExportResolution.FHD_1080.name,
     val containerName: String = OutputContainer.MP4.name,
-    val animatedNeonBar: Boolean = false
+    val animatedNeonBar: Boolean = false,
+    val neonFrameBorder: Boolean = false
 )
 
 data class SavedSticker(
@@ -144,7 +156,8 @@ data class SavedSticker(
     val normalizedX: Float,
     val normalizedY: Float,
     val widthFraction: Float,
-    val opacity: Float
+    val opacity: Float,
+    val rotationDeg: Float = 0f
 )
 
 sealed class ExportState {
@@ -158,7 +171,8 @@ sealed class ExportState {
     data class Success(
         val outputPath: String,
         val contentUri: Uri?,
-        val elapsedSeconds: Double
+        val elapsedSeconds: Double,
+        val isImage: Boolean = false
     ) : ExportState()
     data class Error(val message: String) : ExportState()
 }
@@ -172,6 +186,8 @@ data class EditorUiState(
     val textLayers: List<TextOverlay> = emptyList(),
     val selectedTextId: String? = null,
     val batchQueue: List<BatchAudioItem> = emptyList(),
+    val chapterQueue: List<BatchAudioItem> = emptyList(),
+    val recentExports: List<ExportedVideoItem> = emptyList(),
     val savedTemplates: List<SavedTemplate> = emptyList(),
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,

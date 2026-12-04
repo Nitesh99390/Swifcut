@@ -8,10 +8,14 @@ import android.provider.OpenableColumns
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.swiftcut.editor.data.ExportsRepository
 import com.swiftcut.editor.data.ProjectRepository
+import com.swiftcut.editor.data.SettingsRepository
+import com.swiftcut.editor.ui.components.formatTimecode
 import com.swiftcut.editor.engine.FastRenderEngine
 import com.swiftcut.editor.model.*
 import com.swiftcut.editor.service.ExportForegroundService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -34,9 +38,21 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     private val renderEngine = FastRenderEngine(application)
     private val projectRepo = ProjectRepository(application)
+    private val exportsRepo = ExportsRepository(application)
+    private val settingsRepo = SettingsRepository(application)
 
     private val _uiState = MutableStateFlow(EditorUiState(savedTemplates = projectRepo.loadTemplates()))
     val uiState: StateFlow<EditorUiState> = _uiState.asStateFlow()
+
+    init {
+        refreshRecentExports()
+        viewModelScope.launch {
+            val (res, cont) = settingsRepo.loadDefaults()
+            _uiState.update {
+                it.copy(exportSettings = it.exportSettings.copy(resolution = res, container = cont))
+            }
+        }
+    }
 
     private val undoStack = ArrayDeque<UndoSnapshot>()
     private val redoStack = ArrayDeque<UndoSnapshot>()
@@ -86,6 +102,159 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 canUndo = undoStack.isNotEmpty(),
                 canRedo = redoStack.isNotEmpty()
             )
+        }
+    }
+
+
+    fun refreshRecentExports() {
+        viewModelScope.launch {
+            val list = exportsRepo.loadRecentExports()
+            _uiState.update { it.copy(recentExports = list) }
+        }
+    }
+
+    fun transformSticker(id: String, zoomFactor: Float, rotationDeltaDeg: Float) {
+        _uiState.update { state ->
+            state.copy(
+                stickers = state.stickers.map { st ->
+                    if (st.id == id) {
+                        st.copy(
+                            widthFraction = (st.widthFraction * zoomFactor).coerceIn(0.10f, 0.80f),
+                            rotationDeg = (st.rotationDeg + rotationDeltaDeg) % 360f
+                        )
+                    } else st
+                }
+            )
+        }
+    }
+
+    fun addChapterFiles(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            val items = uris.map { uri ->
+                val name = queryDisplayName(uri)
+                val mime = getApplication<Application>().contentResolver.getType(uri) ?: "audio/mpeg"
+                val dur = probeDurationMs(uri).coerceAtLeast(1_000L)
+                BatchAudioItem(uri = uri, displayName = name, mimeType = mime, durationMs = dur)
+            }
+            _uiState.update {
+                it.copy(
+                    chapterQueue = it.chapterQueue + items,
+                    statusToast = "Added ${items.size} chapter(s) for merging"
+                )
+            }
+        }
+    }
+
+
+    fun setPersistentResolution(res: ExportResolution) {
+        _uiState.update { it.copy(exportSettings = it.exportSettings.copy(resolution = res)) }
+        viewModelScope.launch { settingsRepo.saveResolution(res) }
+    }
+
+    fun setPersistentContainer(container: OutputContainer) {
+        _uiState.update { it.copy(exportSettings = it.exportSettings.copy(container = container)) }
+        viewModelScope.launch { settingsRepo.saveContainer(container) }
+    }
+
+    fun moveChapter(fromIndex: Int, toIndex: Int) {
+        _uiState.update { state ->
+            val list = state.chapterQueue.toMutableList()
+            if (fromIndex !in list.indices || toIndex !in list.indices) return@update state
+            val item = list.removeAt(fromIndex)
+            list.add(toIndex, item)
+            state.copy(chapterQueue = list)
+        }
+    }
+
+    fun removeChapterItem(id: String) {
+        _uiState.update { it.copy(chapterQueue = it.chapterQueue.filterNot { c -> c.id == id }) }
+    }
+
+    fun clearChapters() {
+        _uiState.update { it.copy(chapterQueue = emptyList()) }
+    }
+
+    fun buildYouTubeTimestamps(): String {
+        val chapters = _uiState.value.chapterQueue
+        if (chapters.isEmpty()) return ""
+        val sb = StringBuilder()
+        var cursorMs = 0L
+        chapters.forEachIndexed { idx, ch ->
+            val cleanTitle = ch.displayName.substringBeforeLast('.').ifBlank { "Chapter ${idx + 1}" }
+            sb.append(formatTimecode(cursorMs)).append(" ").append(cleanTitle).append("\n")
+            cursorMs += ch.durationMs
+        }
+        return sb.toString().trim()
+    }
+
+    fun startMergedChaptersExport() {
+        val state = _uiState.value
+        if (state.exportState is ExportState.Running) return
+        exportJob = viewModelScope.launch {
+            try {
+                _uiState.update { it.copy(exportState = ExportState.Running("Joining chapters...", 0, "", "Merging ${state.chapterQueue.size} chapters")) }
+                startForegroundServiceSafe("Merging ${state.chapterQueue.size} chapters...", 0)
+                val outcome = renderEngine.exportMergedChapters(
+                    visual = state.visualClip,
+                    chapters = state.chapterQueue,
+                    bgm = state.bgmClip,
+                    stickers = state.stickers,
+                    textLayers = state.textLayers,
+                    settings = state.exportSettings,
+                    onProgress = { stage, pct, speed ->
+                        _uiState.update { it.copy(exportState = ExportState.Running(stage, pct, speed, "Chapters Merge (${state.chapterQueue.size})")) }
+                        val now = System.currentTimeMillis()
+                        if (now - lastNotifUpdateMs >= 500L) {
+                            lastNotifUpdateMs = now
+                            ExportForegroundService.updateProgressNotification(getApplication(), stage, pct)
+                        }
+                    }
+                )
+                stopForegroundServiceSafe()
+                refreshRecentExports()
+                _uiState.update {
+                    when (outcome) {
+                        is FastRenderEngine.RenderOutcome.Success ->
+                            it.copy(exportState = ExportState.Success(outcome.outputPath, outcome.contentUri, outcome.elapsedSec))
+                        is FastRenderEngine.RenderOutcome.Failure ->
+                            it.copy(exportState = ExportState.Error(outcome.reason))
+                        FastRenderEngine.RenderOutcome.Cancelled ->
+                            it.copy(exportState = ExportState.Idle)
+                    }
+                }
+            } catch (ce: CancellationException) {
+                stopForegroundServiceSafe()
+                _uiState.update { it.copy(exportState = ExportState.Idle) }
+                throw ce
+            } catch (t: Throwable) {
+                stopForegroundServiceSafe()
+                _uiState.update { it.copy(exportState = ExportState.Error("Merge error: ${t.javaClass.simpleName}: ${t.message}")) }
+            }
+        }
+    }
+
+    fun exportThumbnailSnapshot() {
+        val state = _uiState.value
+        if (state.exportState is ExportState.Running) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(exportState = ExportState.Running("Rendering HD Thumbnail...", 50)) }
+            val outcome = renderEngine.exportThumbnail(
+                visual = state.visualClip,
+                stickers = state.stickers,
+                textLayers = state.textLayers,
+                settings = state.exportSettings
+            )
+            _uiState.update {
+                when (outcome) {
+                    is FastRenderEngine.RenderOutcome.Success ->
+                        it.copy(exportState = ExportState.Success(outcome.outputPath, outcome.contentUri, outcome.elapsedSec, isImage = true))
+                    is FastRenderEngine.RenderOutcome.Failure ->
+                        it.copy(exportState = ExportState.Error(outcome.reason))
+                    FastRenderEngine.RenderOutcome.Cancelled ->
+                        it.copy(exportState = ExportState.Idle)
+                }
+            }
         }
     }
 
@@ -259,6 +428,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 }
 
                 stopForegroundServiceSafe()
+                refreshRecentExports()
                 val elapsed = (System.currentTimeMillis() - batchStart) / 1000.0
                 _uiState.update {
                     it.copy(
@@ -270,6 +440,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         )
                     )
                 }
+            } catch (ce: CancellationException) {
+                stopForegroundServiceSafe()
+                _uiState.update { it.copy(exportState = ExportState.Idle) }
+                throw ce
             } catch (t: Throwable) {
                 stopForegroundServiceSafe()
                 _uiState.update {
@@ -487,7 +661,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             bgmName = s.bgmClip?.displayName,
             bgmVolume = s.bgmClip?.volume ?: 0.15f,
             stickers = s.stickers.map {
-                SavedSticker(it.id, it.uri.toString(), it.displayName, it.isAnimatedGif, it.normalizedX, it.normalizedY, it.widthFraction, it.opacity)
+                SavedSticker(it.id, it.uri.toString(), it.displayName, it.isAnimatedGif, it.normalizedX, it.normalizedY, it.widthFraction, it.opacity, it.rotationDeg)
             },
             textLayers = s.textLayers,
             aspectRatioName = s.exportSettings.aspectRatio.name,
@@ -495,7 +669,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             colorFilterName = s.exportSettings.colorFilter.name,
             resolutionName = s.exportSettings.resolution.name,
             containerName = s.exportSettings.container.name,
-            animatedNeonBar = s.exportSettings.animatedNeonBar
+            animatedNeonBar = s.exportSettings.animatedNeonBar,
+            neonFrameBorder = s.exportSettings.neonFrameBorder
         )
         val updated = projectRepo.saveTemplate(tpl)
         _uiState.update { it.copy(savedTemplates = updated, statusToast = "Template '${tpl.name}' saved!") }
@@ -517,7 +692,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             } else null
 
             val restoredStickers = tpl.stickers.map {
-                StickerOverlay(it.id, Uri.parse(it.uriString), it.displayName, it.isAnimatedGif, it.normalizedX, it.normalizedY, it.widthFraction, it.opacity)
+                StickerOverlay(it.id, Uri.parse(it.uriString), it.displayName, it.isAnimatedGif, it.normalizedX, it.normalizedY, it.widthFraction, it.opacity, it.rotationDeg)
             }
 
             state.copy(
@@ -534,7 +709,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     colorFilter = runCatching { ColorFilterPreset.valueOf(tpl.colorFilterName) }.getOrDefault(ColorFilterPreset.NONE),
                     resolution = runCatching { ExportResolution.valueOf(tpl.resolutionName) }.getOrDefault(ExportResolution.FHD_1080),
                     container = runCatching { OutputContainer.valueOf(tpl.containerName) }.getOrDefault(OutputContainer.MP4),
-                    animatedNeonBar = tpl.animatedNeonBar
+                    animatedNeonBar = tpl.animatedNeonBar,
+                    neonFrameBorder = tpl.neonFrameBorder
                 )
             )
         }
@@ -569,6 +745,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(isPlaying = playing) }
     }
 
+    fun updateOutputFileName(name: String) {
+        _uiState.update { it.copy(exportSettings = it.exportSettings.copy(outputFileName = name)) }
+    }
+
     fun updateExportSettings(transform: (ExportSettings) -> ExportSettings) {
         pushUndoSnapshot()
         _uiState.update { it.copy(exportSettings = transform(it.exportSettings)) }
@@ -601,6 +781,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 )
 
                 stopForegroundServiceSafe()
+                refreshRecentExports()
 
                 _uiState.update {
                     when (outcome) {
@@ -612,6 +793,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                             it.copy(exportState = ExportState.Idle)
                     }
                 }
+            } catch (ce: CancellationException) {
+                stopForegroundServiceSafe()
+                _uiState.update { it.copy(exportState = ExportState.Idle) }
+                throw ce
             } catch (t: Throwable) {
                 stopForegroundServiceSafe()
                 _uiState.update {

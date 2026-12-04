@@ -8,6 +8,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -50,6 +52,7 @@ fun PreviewCanvas(
     onAddMediaClick: () -> Unit,
     onSelectSticker: (String?) -> Unit,
     onMoveSticker: (String, Float, Float) -> Unit,
+    onTransformSticker: (String, Float, Float) -> Unit,
     onSelectText: (String?) -> Unit,
     onMoveText: (String, Float, Float) -> Unit,
     onCenterSelected: () -> Unit,
@@ -141,6 +144,16 @@ fun PreviewCanvas(
                 }
             }
 
+            // Built-in Glowing Neon Frame Border
+            if (state.exportSettings.neonFrameBorder) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(4.dp)
+                        .border(2.5.dp, AccentCyan.copy(alpha = 0.78f), RoundedCornerShape(6.dp))
+                )
+            }
+
             // Built-in Animated Neon Pulse Bar
             if (state.exportSettings.animatedNeonBar) {
                 val barOffsetPx = (barSwing * canvasSize.width).roundToInt()
@@ -166,14 +179,18 @@ fun PreviewCanvas(
                 Box(
                     modifier = Modifier
                         .offset { IntOffset(offsetX, offsetY) }
+                        .graphicsLayer { rotationZ = st.rotationDeg }
                         .width(stickerWidthDp.coerceAtLeast(36.dp))
                         .alpha(st.opacity)
                         .then(if (isSelected) Modifier.border(1.5.dp, AccentCyan, RoundedCornerShape(4.dp)) else Modifier)
                         .pointerInput(st.id, canvasSize) {
-                            detectDragGestures(onDragStart = { onSelectSticker(st.id) }) { change, dragAmount ->
-                                change.consume()
+                            detectTransformGestures { _, pan, zoom, rotation ->
+                                onSelectSticker(st.id)
                                 if (canvasSize.width > 0 && canvasSize.height > 0) {
-                                    onMoveSticker(st.id, dragAmount.x / canvasSize.width.toFloat(), dragAmount.y / canvasSize.height.toFloat())
+                                    onMoveSticker(st.id, pan.x / canvasSize.width.toFloat(), pan.y / canvasSize.height.toFloat())
+                                }
+                                if (abs(zoom - 1f) > 0.005f || abs(rotation) > 0.2f) {
+                                    onTransformSticker(st.id, zoom, rotation)
                                 }
                             }
                         }

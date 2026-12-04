@@ -32,12 +32,19 @@ import com.swiftcut.editor.model.EditorUiState
 import com.swiftcut.editor.model.ExportResolution
 import com.swiftcut.editor.model.OutputContainer
 import com.swiftcut.editor.model.SavedTemplate
+import android.content.Intent
+import androidx.compose.ui.layout.ContentScale
+import coil.compose.AsyncImage
+import androidx.compose.ui.platform.LocalContext
+import com.swiftcut.editor.model.ExportedVideoItem
 import com.swiftcut.editor.ui.components.bounceClick
+import com.swiftcut.editor.ui.components.formatTimecode
 import com.swiftcut.editor.ui.theme.*
 import kotlinx.coroutines.delay
 
 enum class HomeTab(val label: String, val icon: ImageVector) {
     HOME("Home", Icons.Default.Home),
+    EXPORTS("Exports", Icons.Default.VideoLibrary),
     TEMPLATES("Templates", Icons.Default.Bookmarks),
     SETTINGS("Settings", Icons.Default.Settings)
 }
@@ -104,8 +111,10 @@ fun HomeScreen(
     onLoadTemplate: (SavedTemplate) -> Unit,
     onDeleteTemplate: (String) -> Unit,
     onSetDefaultResolution: (ExportResolution) -> Unit,
-    onSetDefaultContainer: (OutputContainer) -> Unit
+    onSetDefaultContainer: (OutputContainer) -> Unit,
+    onRefreshExports: () -> Unit = {}
 ) {
+    val context = LocalContext.current
     var activeTab by remember { mutableStateOf(HomeTab.HOME) }
     val haptic = LocalHapticFeedback.current
 
@@ -162,11 +171,11 @@ fun HomeScreen(
                                 tint = if (selected) AccentCyan else TextSecondary,
                                 modifier = Modifier.size(18.dp)
                             )
-                            Spacer(Modifier.width(6.dp))
+                            Spacer(Modifier.width(4.dp))
                             Text(
                                 text = tab.label,
                                 color = if (selected) AccentCyan else TextSecondary,
-                                fontSize = 12.sp,
+                                fontSize = 11.sp,
                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                 maxLines = 1
                             )
@@ -211,7 +220,7 @@ fun HomeScreen(
                                     .border(1.dp, AccentCyan.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
                                     .padding(horizontal = 10.dp, vertical = 5.dp)
                             ) {
-                                Text("v1.0.01", color = AccentCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                Text("v1.0.04", color = AccentCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                             }
                         }
 
@@ -294,7 +303,7 @@ fun HomeScreen(
                                     Column(modifier = Modifier.weight(1f)) {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             Icon(Icons.Default.Bolt, contentDescription = null, tint = TrackAudioAmber, modifier = Modifier.size(22.dp))
-                                            Spacer(Modifier.width(6.dp))
+                                            Spacer(Modifier.width(4.dp))
                                             Text("Fast 10-Hr Mode", color = TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold)
                                         }
                                         Spacer(Modifier.height(6.dp))
@@ -346,6 +355,98 @@ fun HomeScreen(
                             fontSize = 11.sp,
                             modifier = Modifier.align(Alignment.CenterHorizontally)
                         )
+                    }
+                }
+
+
+                HomeTab.EXPORTS -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Column {
+                                Text("Recent Exports", color = TextPrimary, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold)
+                                Text("Movies/SwiftCut (${state.recentExports.size} videos)", color = TextSecondary, fontSize = 12.sp)
+                            }
+                            IconButton(onClick = onRefreshExports) {
+                                Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = AccentCyan)
+                            }
+                        }
+                        if (state.recentExports.isEmpty()) {
+                            Box(
+                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(EditorCard).padding(28.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Icon(Icons.Default.VideoLibrary, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(36.dp))
+                                    Spacer(Modifier.height(8.dp))
+                                    Text("No exported videos yet", color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                                    Text("Export your first 10-hr video to see it here!", color = TextSecondary, fontSize = 12.sp)
+                                }
+                            }
+                        } else {
+                            state.recentExports.forEach { vid ->
+                                val mb = String.format(java.util.Locale.US, "%.1f MB", vid.sizeBytes / (1024.0 * 1024.0))
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(EditorCard)
+                                        .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(16.dp))
+                                        .padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(68.dp)
+                                            .height(44.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(Color.Black),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        AsyncImage(
+                                            model = vid.contentUri,
+                                            contentDescription = vid.displayName,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .size(22.dp)
+                                                .clip(CircleShape)
+                                                .background(Color.Black.copy(alpha = 0.55f)),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(Icons.Default.PlayArrow, contentDescription = null, tint = AccentCyan, modifier = Modifier.size(14.dp))
+                                        }
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(vid.displayName, color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text("${formatTimecode(vid.durationMs)} • $mb", color = TextSecondary, fontSize = 11.sp)
+                                    }
+                                    IconButton(onClick = {
+                                        val share = Intent(Intent.ACTION_SEND).apply {
+                                            type = "video/*"
+                                            putExtra(Intent.EXTRA_STREAM, vid.contentUri)
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        runCatching { context.startActivity(Intent.createChooser(share, "Share Video")) }
+                                    }) { Icon(Icons.Default.Share, contentDescription = "Share", tint = TrackAudioAmber, modifier = Modifier.size(19.dp)) }
+                                    IconButton(onClick = {
+                                        val view = Intent(Intent.ACTION_VIEW).apply {
+                                            setDataAndType(vid.contentUri, "video/*")
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        runCatching { context.startActivity(view) }
+                                    }) { Icon(Icons.Default.OpenInNew, contentDescription = "Play", tint = AccentCyan, modifier = Modifier.size(19.dp)) }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -452,7 +553,7 @@ fun HomeScreen(
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text("About SwiftCut", color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                            Text("Version 1.0.01 Pro • arm64-v8a • 16KB Ready", color = TextPrimary, fontSize = 13.sp)
+                            Text("Version 1.0.04 Pro • arm64-v8a • 16KB Ready", color = TextPrimary, fontSize = 13.sp)
                             Text("Built for ultra-fast 10-hour audiobook & video exports using zero-reencode stream-copy muxing.", color = TextSecondary, fontSize = 12.sp)
                         }
                     }

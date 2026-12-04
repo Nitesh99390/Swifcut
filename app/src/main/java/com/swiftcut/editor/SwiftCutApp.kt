@@ -7,6 +7,7 @@ import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.decode.GifDecoder
 import coil.decode.ImageDecoderDecoder
+import coil.decode.VideoFrameDecoder
 import java.io.PrintWriter
 import java.io.StringWriter
 import kotlin.system.exitProcess
@@ -15,7 +16,10 @@ class SwiftCutApp : Application(), ImageLoaderFactory {
 
     override fun onCreate() {
         super.onCreate()
-        installGlobalCrashHandler()
+        val procName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) getProcessName() else ""
+        if (!procName.endsWith(":crash_reporter")) {
+            installGlobalCrashHandler()
+        }
     }
 
     override fun newImageLoader(): ImageLoader {
@@ -26,6 +30,7 @@ class SwiftCutApp : Application(), ImageLoaderFactory {
                 } else {
                     add(GifDecoder.Factory())
                 }
+                add(VideoFrameDecoder.Factory())
             }
             .crossfade(true)
             .build()

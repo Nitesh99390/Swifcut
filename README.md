@@ -1,12 +1,13 @@
-# SwiftCut
+# SwiftCut (v1.0.04)
 
-Fast, 100% offline Android video editor built with **Kotlin + Jetpack Compose + Media3 + FFmpegKit**, engineered for instant 10-hour video exports via zero-reencode stream-copy muxing (`-c:v copy`).
+Offline Android Studio for ultra-fast **10-hour audiobook, podcast, and loop-video** creation using **Kotlin + Jetpack Compose + Media3 + FFmpegKit**.
 
-## Signed Release Builds (GitHub Actions)
-Add these 4 repository secrets under **Settings -> Secrets and variables -> Actions**:
-- `KEYSTORE_BASE64`
-- `KEYSTORE_PASSWORD`
-- `KEY_ALIAS`
-- `KEY_PASSWORD`
+## How 10-Hour Instant Export Works
+- **Static Image / Loop Video Mode:** Bakes Canvas (16:9 / 9:16 / 1:1, Blur BG), Color Filters, Animated GIF/PNG Stickers (with pinch/rotate), Neon FX, and Multi-Text (with Devanagari/Hindi & custom `.ttf`/`.otf` fonts) once into a short base loop, then muxes with `-stream_loop -1 -c:v copy` against 10+ hours of audio in seconds.
+- **Standard Video Mode:** Performs lossless keyframe stream-copy trimming (`-c copy`) and optional audio replacement without re-encoding.
+- **Chapter Joiner & Batch Queue:** Merge multiple chapters into one long video with auto-generated YouTube timestamps, or batch-export multiple episodes back-to-back.
 
-Every push to `main` automatically builds and uploads signed per-ABI Release APKs (`arm64-v8a`, `armeabi-v7a`).
+## Build & Signing (GitHub Actions)
+- Target ABI: `arm64-v8a` (64-bit modern Android devices; `armeabi-v7a` intentionally excluded for smaller APKs).
+- GitHub Actions decodes `KEYSTORE_BASE64` into `KEYSTORE_PATH` and signs `assembleRelease` using `KEYSTORE_PASSWORD`, `KEY_ALIAS`, and `KEY_PASSWORD`.
+- **License Note:** Uses `com.antonkarpenko:ffmpeg-kit-full-gpl:2.1.0` (GPLv3). Distribute accordingly under GPL-compatible terms.

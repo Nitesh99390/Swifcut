@@ -5,6 +5,8 @@ import android.content.Intent
 import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.Bundle
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -12,6 +14,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.ui.graphics.Brush
 import androidx.media3.common.Player
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -20,6 +23,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import com.swiftcut.editor.ui.components.ExportStatusDialogs
+import com.swiftcut.editor.ui.components.MediaSourcePickerDialog
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -96,6 +102,7 @@ fun SwiftCutAppRoot(vm: EditorViewModel = viewModel()) {
                 HomeScreen(
                     state = state,
                     onNewProject = {
+                        vm.resetProject()
                         openBatchOnEnter = false
                         inEditor = true
                     },
@@ -113,8 +120,9 @@ fun SwiftCutAppRoot(vm: EditorViewModel = viewModel()) {
                         inEditor = true
                     },
                     onDeleteTemplate = { vm.deleteTemplate(it) },
-                    onSetDefaultResolution = { res -> vm.updateExportSettings { it.copy(resolution = res) } },
-                    onSetDefaultContainer = { c -> vm.updateExportSettings { it.copy(container = c) } }
+                    onSetDefaultResolution = { res -> vm.setPersistentResolution(res) },
+                    onSetDefaultContainer = { c -> vm.setPersistentContainer(c) },
+                    onRefreshExports = { vm.refreshRecentExports() }
                 )
             } else {
                 SwiftCutEditorScreen(
@@ -137,11 +145,13 @@ fun SwiftCutAppRoot(vm: EditorViewModel = viewModel()) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Boolean = false, onBackHome: () -> Unit = {}) {
+    BackHandler(onBack = onBackHome)
     val state by vm.uiState.collectAsState()
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
 
     var showBatchSheet by remember { mutableStateOf(initialOpenBatch) }
+    var showChaptersSheet by remember { mutableStateOf(false) }
     var showTemplatesSheet by remember { mutableStateOf(false) }
     var showAudioStudioSheet by remember { mutableStateOf(false) }
     var showStickerSheet by remember { mutableStateOf(false) }
@@ -178,6 +188,13 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
         if (uri != null) {
             runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
             vm.selectAudioMedia(uri)
+        }
+    }
+
+    val chapterAudioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) {
+            uris.forEach { uri -> runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } }
+            vm.addChapterFiles(uris)
         }
     }
 
@@ -235,6 +252,7 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
             else -> state.audioClip?.uri
         }
         if (previewUri != null) {
+            exoPlayer.repeatMode = if (state.visualClip?.type == VisualType.LOOP_VIDEO) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
             exoPlayer.setMediaItem(MediaItem.fromUri(previewUri))
             exoPlayer.prepare()
         }
@@ -312,6 +330,7 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
                 onAddMediaClick = { showMediaChoiceDialog = true },
                 onSelectSticker = { vm.selectSticker(it) },
                 onMoveSticker = { id, dx, dy -> vm.moveSticker(id, dx, dy) },
+                onTransformSticker = { id, z, r -> vm.transformSticker(id, z, r) },
                 onSelectText = { vm.selectTextLayer(it) },
                 onMoveText = { id, dx, dy -> vm.moveTextLayer(id, dx, dy) },
                 onCenterSelected = {
@@ -393,6 +412,8 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
             ) {
                 DockButton(Icons.Default.PermMedia, "Media") { showMediaChoiceDialog = true }
                 DockButton(Icons.Default.LibraryMusic, "Audio") { audioPicker.launch(arrayOf("audio/*")) }
+                DockButton(Icons.Default.PlaylistAdd, if (state.chapterQueue.isNotEmpty()) "Join (${state.chapterQueue.size})" else "Join Audio") { showChaptersSheet = true }
+                DockButton(Icons.Default.PhotoCamera, "Thumb") { vm.exportThumbnailSnapshot() }
                 DockButton(Icons.Default.QueueMusic, if (state.batchQueue.isNotEmpty()) "Batch (${state.batchQueue.size})" else "Batch") { showBatchSheet = true }
                 DockButton(Icons.Default.GraphicEq, "Studio") { showAudioStudioSheet = true }
                 DockButton(Icons.Default.AutoAwesome, if (state.stickers.isNotEmpty()) "GIF (${state.stickers.size})" else "GIF/Sticker") { showStickerSheet = true }
@@ -401,6 +422,75 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
                 DockButton(Icons.Default.AspectRatio, "Canvas") { showCanvasSheet = true }
                 DockButton(Icons.Default.ContentCut, "Trim") { showTrimSheet = true }
                 DockButton(Icons.Default.Bookmarks, "Templates") { showTemplatesSheet = true }
+            }
+        }
+    }
+
+
+    // Multi-Chapter Audio Joiner + Auto YouTube Timestamps Sheet
+    if (showChaptersSheet) {
+        ModalBottomSheet(onDismissRequest = { showChaptersSheet = false }, containerColor = EditorSurface) {
+            Column(modifier = Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Chapter Joiner (${state.chapterQueue.size})", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Button(
+                        onClick = { chapterAudioPicker.launch(arrayOf("audio/*")) },
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.Black)
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Pick Chapters", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                }
+                Text("Join 10-20 audio chapters into ONE 10-hour video + auto-generate YouTube timestamps!", color = TextSecondary, fontSize = 11.sp)
+
+                if (state.chapterQueue.isNotEmpty()) {
+                    val totalMs = state.chapterQueue.sumOf { it.durationMs }
+                    Text("Total Combined Length: ${formatTimecode(totalMs)}", color = AccentCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 220.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        state.chapterQueue.forEachIndexed { idx, ch ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(EditorCard).padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text("${idx + 1}. ${ch.displayName} (${formatTimecode(ch.durationMs)})", color = TextPrimary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                IconButton(onClick = { vm.moveChapter(idx, idx - 1) }, enabled = idx > 0, modifier = Modifier.size(24.dp)) {
+                                    Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Move Up", tint = if (idx > 0) AccentCyan else TextSecondary.copy(alpha = 0.3f), modifier = Modifier.size(18.dp))
+                                }
+                                IconButton(onClick = { vm.moveChapter(idx, idx + 1) }, enabled = idx < state.chapterQueue.lastIndex, modifier = Modifier.size(24.dp)) {
+                                    Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Move Down", tint = if (idx < state.chapterQueue.lastIndex) AccentCyan else TextSecondary.copy(alpha = 0.3f), modifier = Modifier.size(18.dp))
+                                }
+                                IconButton(onClick = { vm.removeChapterItem(ch.id) }, modifier = Modifier.size(24.dp)) {
+                                    Icon(Icons.Default.Close, contentDescription = "Remove", tint = Color(0xFFFB7185), modifier = Modifier.size(15.dp))
+                                }
+                            }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = {
+                                val ts = vm.buildYouTubeTimestamps()
+                                val cm = context.getSystemService(ClipboardManager::class.java)
+                                cm?.setPrimaryClip(ClipData.newPlainText("YouTube Chapters", ts))
+                                Toast.makeText(context, "YouTube timestamps copied!", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) { Text("Copy Timestamps", fontSize = 11.sp) }
+                        Button(
+                            onClick = { showChaptersSheet = false; vm.startMergedChaptersExport() },
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.Black),
+                            modifier = Modifier.weight(1.2f)
+                        ) { Text("Merge & Export", fontWeight = FontWeight.Bold, fontSize = 12.sp) }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
             }
         }
     }
@@ -425,20 +515,25 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
                 if (state.batchQueue.isEmpty()) {
                     Text("Queue is empty. Tap 'Pick Audios' to add multiple files.", color = TextSecondary, fontSize = 12.sp)
                 } else {
-                    state.batchQueue.take(6).forEachIndexed { idx, item ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(EditorCard).padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text("${idx + 1}. ${item.displayName} (${formatTimecode(item.durationMs)})", color = TextPrimary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                            IconButton(onClick = { vm.removeBatchItem(item.id) }, modifier = Modifier.size(24.dp)) {
-                                Icon(Icons.Default.Close, contentDescription = "Remove", tint = Color(0xFFFB7185), modifier = Modifier.size(16.dp))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 220.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        state.batchQueue.forEachIndexed { idx, item ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(EditorCard).padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("${idx + 1}. ${item.displayName} (${formatTimecode(item.durationMs)})", color = TextPrimary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                IconButton(onClick = { vm.removeBatchItem(item.id) }, modifier = Modifier.size(24.dp)) {
+                                    Icon(Icons.Default.Close, contentDescription = "Remove", tint = Color(0xFFFB7185), modifier = Modifier.size(16.dp))
+                                }
                             }
                         }
-                    }
-                    if (state.batchQueue.size > 6) {
-                        Text("+ ${state.batchQueue.size - 6} more queued...", color = AccentCyan, fontSize = 11.sp)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                         OutlinedButton(onClick = { vm.clearBatchQueue() }, modifier = Modifier.weight(1f)) { Text("Clear All") }
@@ -454,26 +549,14 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
         }
     }
 
-    // Media Picker Dialog
     if (showMediaChoiceDialog) {
-        AlertDialog(
-            onDismissRequest = { showMediaChoiceDialog = false },
-            containerColor = EditorCard,
-            title = { Text("Choose Visual Source", color = TextPrimary) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(onClick = { pendingVisualType = VisualType.STATIC_IMAGE; showMediaChoiceDialog = false; visualPicker.launch(arrayOf("image/*")) }, modifier = Modifier.fillMaxWidth()) {
-                        Text("Static Image (10-Hr Instant Mode)")
-                    }
-                    Button(onClick = { pendingVisualType = VisualType.LOOP_VIDEO; showMediaChoiceDialog = false; visualPicker.launch(arrayOf("video/*")) }, modifier = Modifier.fillMaxWidth()) {
-                        Text("Looping Video (10-Hr Instant)")
-                    }
-                    OutlinedButton(onClick = { pendingVisualType = VisualType.STANDARD_VIDEO; showMediaChoiceDialog = false; visualPicker.launch(arrayOf("video/*")) }, modifier = Modifier.fillMaxWidth()) {
-                        Text("Standard Video (Lossless Cut)")
-                    }
-                }
-            },
-            confirmButton = {}
+        MediaSourcePickerDialog(
+            onDismiss = { showMediaChoiceDialog = false },
+            onPickType = { type ->
+                pendingVisualType = type
+                showMediaChoiceDialog = false
+                visualPicker.launch(arrayOf(if (type == VisualType.STATIC_IMAGE) "image/*" else "video/*"))
+            }
         )
     }
 
@@ -603,6 +686,13 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
                     }
                     Switch(checked = state.exportSettings.animatedNeonBar, onCheckedChange = { checked -> vm.updateExportSettings { it.copy(animatedNeonBar = checked) } })
                 }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column {
+                        Text("Glowing Neon Frame Border", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Crisp cyan studio border on video & thumbnail", color = TextSecondary, fontSize = 11.sp)
+                    }
+                    Switch(checked = state.exportSettings.neonFrameBorder, onCheckedChange = { checked -> vm.updateExportSettings { it.copy(neonFrameBorder = checked) } })
+                }
                 Spacer(Modifier.height(12.dp))
             }
         }
@@ -716,12 +806,16 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
             Column(modifier = Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("Fast Export Settings", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                 Text(
-                    "${state.exportSettings.targetWidth}×${state.exportSettings.targetHeight} • " +
-                        if (state.hasAnimatedVisuals) "Animated Base-Loop + Stream Copy" else "1-FPS Base-Loop + Stream Copy",
+                    when (state.visualClip?.type) {
+                        VisualType.STANDARD_VIDEO -> "Lossless Stream-Copy Cut (No Re-encode; Overlays/Filters skipped)"
+                        VisualType.LOOP_VIDEO -> "${state.exportSettings.targetWidth}×${state.exportSettings.targetHeight} • Loop Video + Stream Copy"
+                        else -> "${state.exportSettings.targetWidth}×${state.exportSettings.targetHeight} • " +
+                            if (state.hasAnimatedVisuals) "Animated Base-Loop + Stream Copy" else "1-FPS Base-Loop + Stream Copy"
+                    },
                     color = AccentCyan,
                     fontSize = 12.sp
                 )
-                OutlinedTextField(value = state.exportSettings.outputFileName, onValueChange = { name -> vm.updateExportSettings { it.copy(outputFileName = name) } }, label = { Text("Output File Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = state.exportSettings.outputFileName, onValueChange = { name -> vm.updateOutputFileName(name) }, label = { Text("Output File Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutputContainer.entries.forEach { container ->
                         FilterChip(selected = state.exportSettings.container == container, onClick = { vm.updateExportSettings { it.copy(container = container) } }, label = { Text(container.ext.uppercase()) })
@@ -738,72 +832,12 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
         }
     }
 
-    // Export Progress / Result Dialog (with Play + Share!)
-    when (val exp = state.exportState) {
-        is ExportState.Running -> {
-            AlertDialog(
-                onDismissRequest = {},
-                containerColor = EditorCard,
-                title = { Text(if (exp.batchSummary.isNotBlank()) "Batch Exporting..." else "Exporting...", color = TextPrimary) },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (exp.batchSummary.isNotBlank()) {
-                            Text(exp.batchSummary, color = AccentCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                        Text(exp.stage, color = TextSecondary, fontSize = 13.sp)
-                        LinearProgressIndicator(progress = { exp.progressPercent / 100f }, modifier = Modifier.fillMaxWidth(), color = AccentCyan)
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("${exp.progressPercent}%", color = TextPrimary, fontWeight = FontWeight.Bold)
-                            if (exp.speedLabel.isNotBlank()) Text("Speed: ${exp.speedLabel}", color = AccentCyan, fontWeight = FontWeight.SemiBold)
-                        }
-                    }
-                },
-                confirmButton = { TextButton(onClick = { vm.cancelExport() }) { Text("Cancel", color = Color.Red) } }
-            )
-        }
-        is ExportState.Success -> {
-            AlertDialog(
-                onDismissRequest = { vm.dismissExportResult() },
-                containerColor = EditorCard,
-                title = { Text("Export Complete!", color = AccentCyan) },
-                text = {
-                    Text("Saved in ${String.format(Locale.US, "%.1f", exp.elapsedSeconds)} seconds! — ${exp.outputPath}", color = TextPrimary, fontSize = 13.sp)
-                },
-                confirmButton = {
-                    Row {
-                        if (exp.contentUri != null) {
-                            TextButton(onClick = {
-                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "video/*"
-                                    putExtra(Intent.EXTRA_STREAM, exp.contentUri)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                runCatching { context.startActivity(Intent.createChooser(shareIntent, "Share Video")) }
-                            }) { Text("Share", color = TrackAudioAmber) }
-                            TextButton(onClick = {
-                                val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                                    setDataAndType(exp.contentUri, "video/*")
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                runCatching { context.startActivity(viewIntent) }
-                            }) { Text("Play", color = AccentCyan) }
-                        }
-                        TextButton(onClick = { vm.dismissExportResult() }) { Text("Done", color = TextPrimary) }
-                    }
-                }
-            )
-        }
-        is ExportState.Error -> {
-            AlertDialog(
-                onDismissRequest = { vm.dismissExportResult() },
-                containerColor = EditorCard,
-                title = { Text("Export Failed", color = Color(0xFFFB7185)) },
-                text = { Text(exp.message, color = TextPrimary, fontSize = 12.sp) },
-                confirmButton = { TextButton(onClick = { vm.dismissExportResult() }) { Text("OK") } }
-            )
-        }
-        ExportState.Idle -> {}
-    }
+    ExportStatusDialogs(
+        exportState = state.exportState,
+        context = context,
+        onCancel = { vm.cancelExport() },
+        onDismiss = { vm.dismissExportResult() }
+    )
 }
 
 @Composable

@@ -12,8 +12,8 @@ android {
         applicationId = "com.swiftcut.editor"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "1.0.01"
+        versionCode = 13
+        versionName = "1.0.04"
     }
 
     signingConfigs {
@@ -97,6 +97,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.coil.compose)
     implementation(libs.coil.gif)
+    implementation(libs.coil.video)
     implementation(libs.gson)
     implementation(libs.androidx.datastore.preferences)
 }
