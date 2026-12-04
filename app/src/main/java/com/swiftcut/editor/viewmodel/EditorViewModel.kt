@@ -32,11 +32,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun selectVisualMedia(uri: Uri, type: VisualType) {
         viewModelScope.launch {
             val name = queryDisplayName(uri)
-            val durationMs = if (type == VisualType.STATIC_IMAGE) {
-                10_000L
-            } else {
-                probeDurationMs(uri).coerceAtLeast(1_000L)
-            }
+            val durationMs = if (type == VisualType.STATIC_IMAGE) 10_000L else probeDurationMs(uri).coerceAtLeast(1_000L)
             _uiState.update {
                 it.copy(
                     visualClip = VisualClip(
@@ -75,9 +71,72 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun addSticker(uri: Uri) {
+        viewModelScope.launch {
+            val name = queryDisplayName(uri)
+            val mime = getApplication<Application>().contentResolver.getType(uri) ?: ""
+            val isGif = mime.contains("gif", ignoreCase = true) || name.endsWith(".gif", ignoreCase = true)
+            val sticker = StickerOverlay(
+                uri = uri,
+                displayName = name,
+                isAnimatedGif = isGif
+            )
+            _uiState.update {
+                it.copy(
+                    stickers = it.stickers + sticker,
+                    selectedStickerId = sticker.id
+                )
+            }
+        }
+    }
+
+    fun selectSticker(id: String?) {
+        _uiState.update { it.copy(selectedStickerId = id) }
+    }
+
+    fun moveSticker(id: String, deltaXNorm: Float, deltaYNorm: Float) {
+        _uiState.update { state ->
+            state.copy(
+                stickers = state.stickers.map { st ->
+                    if (st.id == id) {
+                        st.copy(
+                            normalizedX = (st.normalizedX + deltaXNorm).coerceIn(0.08f, 0.92f),
+                            normalizedY = (st.normalizedY + deltaYNorm).coerceIn(0.08f, 0.92f)
+                        )
+                    } else st
+                }
+            )
+        }
+    }
+
+    fun updateStickerStyle(id: String, widthFraction: Float, opacity: Float) {
+        _uiState.update { state ->
+            state.copy(
+                stickers = state.stickers.map { st ->
+                    if (st.id == id) {
+                        st.copy(
+                            widthFraction = widthFraction.coerceIn(0.10f, 0.75f),
+                            opacity = opacity.coerceIn(0.15f, 1.0f)
+                        )
+                    } else st
+                }
+            )
+        }
+    }
+
+    fun removeSticker(id: String) {
+        _uiState.update { state ->
+            val remaining = state.stickers.filterNot { it.id == id }
+            state.copy(
+                stickers = remaining,
+                selectedStickerId = if (state.selectedStickerId == id) remaining.lastOrNull()?.id else state.selectedStickerId
+            )
+        }
+    }
+
     fun updateTextOverlay(
         text: String,
-        fontSizeSp: Int = _uiState.value.textOverlay?.fontSizeSp ?: 44,
+        fontSizeSp: Int = _uiState.value.textOverlay?.fontSizeSp ?: 46,
         colorHex: String = _uiState.value.textOverlay?.colorHex ?: "#FFFFFF",
         showPill: Boolean = _uiState.value.textOverlay?.showBackgroundPill ?: true
     ) {
@@ -93,7 +152,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         colorHex = colorHex,
                         showBackgroundPill = showPill,
                         normalizedX = cur?.normalizedX ?: 0.5f,
-                        normalizedY = cur?.normalizedY ?: 0.84f
+                        normalizedY = cur?.normalizedY ?: 0.85f
                     )
                 )
             }
@@ -138,10 +197,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(isPlaying = playing) }
     }
 
-    fun selectTool(tool: EditorTool) {
-        _uiState.update { it.copy(activeTool = tool) }
-    }
-
     fun updateExportSettings(transform: (ExportSettings) -> ExportSettings) {
         _uiState.update { it.copy(exportSettings = transform(it.exportSettings)) }
     }
@@ -158,6 +213,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 val outcome = renderEngine.exportProject(
                     visual = state.visualClip,
                     audio = state.audioClip,
+                    stickers = state.stickers,
                     textOverlay = state.textOverlay,
                     settings = state.exportSettings,
                     onProgress = { stage, pct, speed ->
@@ -165,7 +221,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                             it.copy(exportState = ExportState.Running(stage, pct, speed))
                         }
                         val now = System.currentTimeMillis()
-                        if (now - lastNotifUpdateMs >= 500L || pct >= 98) {
+                        if (now - lastNotifUpdateMs >= 500L || pct >= 97) {
                             lastNotifUpdateMs = now
                             ExportForegroundService.updateProgressNotification(getApplication(), stage, pct)
                         }

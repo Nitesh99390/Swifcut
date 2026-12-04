@@ -37,12 +37,12 @@ fun MultiTrackTimeline(
         modifier = modifier
             .fillMaxWidth()
             .background(EditorSurface)
-            .padding(vertical = 8.dp)
+            .padding(vertical = 6.dp)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 4.dp),
+                .padding(horizontal = 12.dp, vertical = 3.dp),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(formatTimecode(0L), color = TextSecondary, fontSize = 10.sp)
@@ -55,7 +55,7 @@ fun MultiTrackTimeline(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(152.dp)
+                .height(176.dp)
                 .padding(horizontal = 12.dp)
                 .pointerInput(totalMs) {
                     detectHorizontalDragGestures { change, _ ->
@@ -67,11 +67,11 @@ fun MultiTrackTimeline(
         ) {
             Column(
                 modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 TrackBar(
                     badge = state.visualClip?.type?.badge ?: "MEDIA",
-                    label = state.visualClip?.displayName ?: "Tap 'Media' to add Image or Video",
+                    label = state.visualClip?.displayName ?: "Add Image or Video",
                     color = if (state.visualClip != null) TrackVisualBlue else EditorCard,
                     active = state.visualClip != null,
                     showWaveform = false
@@ -82,15 +82,27 @@ fun MultiTrackTimeline(
                     label = state.audioClip?.let {
                         val dur = (it.trimEndMs - it.trimStartMs).coerceAtLeast(0L)
                         "${it.displayName} (${formatTimecode(dur)})"
-                    } ?: "Tap 'Audio' to add Long Audio / Voiceover",
+                    } ?: "Add Long Audio / Voiceover",
                     color = if (state.audioClip != null) TrackAudioAmber else EditorCard,
                     active = state.audioClip != null,
                     showWaveform = state.audioClip != null
                 )
 
                 TrackBar(
+                    badge = if (state.hasAnimatedGif) "GIF" else "STICKER",
+                    label = if (state.stickers.isNotEmpty()) {
+                        "${state.stickers.size} layer(s): " + state.stickers.joinToString(", ") { it.displayName }
+                    } else {
+                        "Add Animated GIF or PNG Sticker / Logo"
+                    },
+                    color = if (state.stickers.isNotEmpty()) Color(0xFF10B981) else EditorCard,
+                    active = state.stickers.isNotEmpty(),
+                    showWaveform = false
+                )
+
+                TrackBar(
                     badge = "TEXT",
-                    label = state.textOverlay?.text ?: "Tap 'Text' to add Draggable Title / Watermark",
+                    label = state.textOverlay?.text ?: "Add Draggable Title / Watermark",
                     color = if (state.textOverlay != null) TrackTextPurple else EditorCard,
                     active = state.textOverlay != null,
                     showWaveform = false
@@ -107,8 +119,8 @@ fun MultiTrackTimeline(
                 )
                 drawCircle(
                     color = AccentCyan,
-                    radius = 10f,
-                    center = Offset(x, 6f)
+                    radius = 9f,
+                    center = Offset(x, 5f)
                 )
             }
         }
@@ -126,7 +138,7 @@ private fun TrackBar(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(42.dp)
+            .height(38.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(if (active) color.copy(alpha = 0.20f) else EditorCard)
             .border(
@@ -171,7 +183,7 @@ private fun TrackBar(
             Text(
                 text = label,
                 color = if (active) TextPrimary else TextSecondary,
-                fontSize = 12.sp,
+                fontSize = 11.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis

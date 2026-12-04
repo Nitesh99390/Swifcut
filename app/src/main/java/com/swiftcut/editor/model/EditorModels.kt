@@ -21,6 +21,15 @@ enum class CanvasBackgroundStyle(val label: String) {
     CROP_FILL("Crop Fill")
 }
 
+enum class ColorFilterPreset(val label: String, val ffmpegFilter: String?, val previewTintHex: String?) {
+    NONE("Original", null, null),
+    CINEMATIC("Cinematic", "eq=contrast=1.12:saturation=1.18:brightness=-0.03,vignette=PI/5", "#1A0F172A"),
+    WARM_GOLD("Warm Gold", "eq=contrast=1.06:saturation=1.22:gamma_r=1.08:gamma_b=0.92", "#22F59E0B"),
+    COOL_NIGHT("Cool Night", "eq=contrast=1.10:saturation=0.95:gamma_b=1.10:gamma_r=0.92", "#2238BDF8"),
+    VIVID("Vivid Pop", "eq=contrast=1.15:saturation=1.35:brightness=0.02", "#14EC4899"),
+    NOIR_BW("Noir B&W", "hue=s=0,eq=contrast=1.25", "#55111827")
+}
+
 data class VisualClip(
     val id: String = UUID.randomUUID().toString(),
     val uri: Uri,
@@ -42,14 +51,25 @@ data class AudioClip(
     val volume: Float = 1.0f
 )
 
+data class StickerOverlay(
+    val id: String = UUID.randomUUID().toString(),
+    val uri: Uri,
+    val displayName: String,
+    val isAnimatedGif: Boolean = false,
+    val normalizedX: Float = 0.82f,
+    val normalizedY: Float = 0.18f,
+    val widthFraction: Float = 0.24f,
+    val opacity: Float = 1.0f
+)
+
 data class TextOverlay(
     val id: String = UUID.randomUUID().toString(),
     val text: String,
-    val fontSizeSp: Int = 44,
+    val fontSizeSp: Int = 46,
     val colorHex: String = "#FFFFFF",
     val showBackgroundPill: Boolean = true,
     val normalizedX: Float = 0.5f,
-    val normalizedY: Float = 0.84f
+    val normalizedY: Float = 0.85f
 )
 
 enum class OutputContainer(val ext: String, val label: String) {
@@ -67,7 +87,8 @@ data class ExportSettings(
     val container: OutputContainer = OutputContainer.MP4,
     val resolution: ExportResolution = ExportResolution.FHD_1080,
     val aspectRatio: AspectRatioPreset = AspectRatioPreset.LANDSCAPE_16_9,
-    val backgroundStyle: CanvasBackgroundStyle = CanvasBackgroundStyle.BLUR
+    val backgroundStyle: CanvasBackgroundStyle = CanvasBackgroundStyle.BLUR,
+    val colorFilter: ColorFilterPreset = ColorFilterPreset.NONE
 ) {
     val targetWidth: Int
         get() = if (resolution == ExportResolution.FHD_1080) aspectRatio.w1080 else aspectRatio.w720
@@ -94,13 +115,17 @@ sealed class ExportState {
 data class EditorUiState(
     val visualClip: VisualClip? = null,
     val audioClip: AudioClip? = null,
+    val stickers: List<StickerOverlay> = emptyList(),
+    val selectedStickerId: String? = null,
     val textOverlay: TextOverlay? = null,
     val playheadMs: Long = 0L,
     val isPlaying: Boolean = false,
-    val activeTool: EditorTool = EditorTool.MEDIA,
     val exportSettings: ExportSettings = ExportSettings(),
     val exportState: ExportState = ExportState.Idle
 ) {
+    val hasAnimatedGif: Boolean
+        get() = stickers.any { it.isAnimatedGif }
+
     val totalDurationMs: Long
         get() {
             val audioDur = audioClip?.let { (it.trimEndMs - it.trimStartMs).coerceAtLeast(0L) } ?: 0L
@@ -112,12 +137,4 @@ data class EditorUiState(
                 null -> audioDur
             }
         }
-}
-
-enum class EditorTool(val label: String) {
-    MEDIA("Media"),
-    AUDIO("Audio"),
-    TEXT("Text"),
-    CANVAS("Canvas"),
-    TRIM("Trim")
 }

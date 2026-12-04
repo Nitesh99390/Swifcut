@@ -12,8 +12,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -22,33 +23,25 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.ui.PlayerView
-import coil.compose.AsyncImage
 import com.swiftcut.editor.model.*
 import com.swiftcut.editor.ui.components.MultiTrackTimeline
+import com.swiftcut.editor.ui.components.PreviewCanvas
 import com.swiftcut.editor.ui.components.formatTimecode
 import com.swiftcut.editor.ui.theme.*
 import com.swiftcut.editor.viewmodel.EditorViewModel
 import kotlinx.coroutines.delay
 import java.util.Locale
-import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -67,6 +60,8 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel()) {
     val state by vm.uiState.collectAsState()
     val context = LocalContext.current
 
+    var showStickerSheet by remember { mutableStateOf(false) }
+    var showFilterSheet by remember { mutableStateOf(false) }
     var showTextSheet by remember { mutableStateOf(false) }
     var showCanvasSheet by remember { mutableStateOf(false) }
     var showTrimSheet by remember { mutableStateOf(false) }
@@ -84,37 +79,29 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel()) {
         }
     }
 
-    val visualPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
+    val visualPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            }
+            runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
             vm.selectVisualMedia(uri, pendingVisualType)
         }
     }
 
-    val audioPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
+    val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            }
+            runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
             vm.selectAudioMedia(uri)
         }
     }
 
-    val exoPlayer = remember { ExoPlayer.Builder(context).build() }
-
-    DisposableEffect(Unit) {
-        onDispose { exoPlayer.release() }
+    val stickerPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            vm.addSticker(uri)
+        }
     }
+
+    val exoPlayer = remember { ExoPlayer.Builder(context).build() }
+    DisposableEffect(Unit) { onDispose { exoPlayer.release() } }
 
     LaunchedEffect(state.visualClip?.uri, state.audioClip?.uri) {
         val previewUri = when (state.visualClip?.type) {
@@ -127,7 +114,6 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel()) {
         }
     }
 
-    // Live playhead sync while playing
     LaunchedEffect(state.isPlaying) {
         while (state.isPlaying) {
             vm.updatePlayhead(exoPlayer.currentPosition)
@@ -172,127 +158,23 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel()) {
             )
         }
     ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-        ) {
-            // 1. Pro Video / Image Preview Canvas with Aspect Ratio + Blur BG + Draggable Text
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .background(Color(0xFF050507))
-                    .padding(8.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                var canvasSize by remember { mutableStateOf(IntSize(1, 1)) }
+        Column(modifier = Modifier.fillMaxSize().padding(padding)) {
+            PreviewCanvas(
+                state = state,
+                exoPlayer = exoPlayer,
+                onAddMediaClick = { showMediaChoiceDialog = true },
+                onSelectSticker = { vm.selectSticker(it) },
+                onMoveSticker = { id, dx, dy -> vm.moveSticker(id, dx, dy) },
+                onMoveText = { dx, dy -> vm.moveTextOverlay(dx, dy) },
+                modifier = Modifier.weight(1f)
+            )
 
-                Box(
-                    modifier = Modifier
-                        .aspectRatio(state.exportSettings.aspectRatio.ratio)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color.Black)
-                        .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(8.dp))
-                        .onSizeChanged { canvasSize = it },
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (state.visualClip != null && state.visualClip?.type != VisualType.STATIC_IMAGE) {
-                        AndroidView(
-                            factory = { ctx ->
-                                PlayerView(ctx).apply {
-                                    player = exoPlayer
-                                    useController = false
-                                }
-                            },
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    } else if (state.visualClip != null) {
-                        val imgUri = state.visualClip!!.uri
-                        if (state.exportSettings.backgroundStyle == CanvasBackgroundStyle.BLUR) {
-                            AsyncImage(
-                                model = imgUri,
-                                contentDescription = null,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .blur(22.dp)
-                            )
-                            Box(
-                                Modifier
-                                    .fillMaxSize()
-                                    .background(Color.Black.copy(alpha = 0.25f))
-                            )
-                        }
-                        AsyncImage(
-                            model = imgUri,
-                            contentDescription = "Preview",
-                            contentScale = if (state.exportSettings.backgroundStyle == CanvasBackgroundStyle.CROP_FILL)
-                                ContentScale.Crop else ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    } else {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier.clickable { showMediaChoiceDialog = true }
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.AddPhotoAlternate,
-                                contentDescription = null,
-                                tint = AccentCyan,
-                                modifier = Modifier.size(44.dp)
-                            )
-                            Spacer(Modifier.height(6.dp))
-                            Text("Tap to Add Image or Video", color = TextSecondary, fontSize = 13.sp)
-                        }
-                    }
-
-                    // Draggable Live Text Overlay
-                    state.textOverlay?.let { overlay ->
-                        val parsedColor = remember(overlay.colorHex) {
-                            runCatching { Color(AndroidColor.parseColor(overlay.colorHex)) }.getOrDefault(Color.White)
-                        }
-                        val offsetX = ((overlay.normalizedX - 0.5f) * canvasSize.width).roundToInt()
-                        val offsetY = ((overlay.normalizedY - 0.5f) * canvasSize.height).roundToInt()
-
-                        Box(
-                            modifier = Modifier
-                                .offset { IntOffset(offsetX, offsetY) }
-                                .pointerInput(canvasSize) {
-                                    detectDragGestures { change, dragAmount ->
-                                        change.consume()
-                                        if (canvasSize.width > 0 && canvasSize.height > 0) {
-                                            vm.moveTextOverlay(
-                                                dragAmount.x / canvasSize.width.toFloat(),
-                                                dragAmount.y / canvasSize.height.toFloat()
-                                            )
-                                        }
-                                    }
-                                }
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(
-                                    if (overlay.showBackgroundPill) Color.Black.copy(alpha = 0.58f)
-                                    else Color.Transparent
-                                )
-                                .padding(horizontal = 10.dp, vertical = 5.dp)
-                        ) {
-                            Text(
-                                text = overlay.text,
-                                color = parsedColor,
-                                fontSize = (overlay.fontSizeSp * 0.42f).sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-                }
-            }
-
-            // 2. Transport Controls Row
+            // Transport Controls
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(AmoledBlack)
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -315,13 +197,13 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel()) {
                     )
                 }
                 Text(
-                    text = "${state.exportSettings.backgroundStyle.label} • Fast",
+                    text = if (state.hasAnimatedGif) "GIF Loop • Fast" else "Stream-Copy Ready",
                     color = AccentCyan,
                     fontSize = 11.sp
                 )
             }
 
-            // 3. 10-Hour Safe Multi-Track Timeline
+            // 4-Track 10-Hour Safe Timeline
             MultiTrackTimeline(
                 state = state,
                 onSeek = { ms ->
@@ -330,24 +212,27 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel()) {
                 }
             )
 
-            // 4. Bottom 5-Tool Pro Dock
+            // Scrollable Pro Studio Tool Dock
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(AmoledBlack)
-                    .padding(vertical = 10.dp, horizontal = 8.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly
+                    .horizontalScroll(rememberScrollState())
+                    .padding(vertical = 8.dp, horizontal = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 DockButton(Icons.Default.PermMedia, "Media") { showMediaChoiceDialog = true }
                 DockButton(Icons.Default.LibraryMusic, "Audio") { audioPicker.launch(arrayOf("audio/*")) }
+                DockButton(Icons.Default.AutoAwesome, "GIF/Sticker") { showStickerSheet = true }
                 DockButton(Icons.Default.Title, "Text") { showTextSheet = true }
+                DockButton(Icons.Default.ColorLens, "Filter") { showFilterSheet = true }
                 DockButton(Icons.Default.AspectRatio, "Canvas") { showCanvasSheet = true }
                 DockButton(Icons.Default.ContentCut, "Trim") { showTrimSheet = true }
             }
         }
     }
 
-    // Media Source Picker Dialog
+    // Media Picker Dialog
     if (showMediaChoiceDialog) {
         AlertDialog(
             onDismissRequest = { showMediaChoiceDialog = false },
@@ -387,12 +272,99 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel()) {
         )
     }
 
-    // Canvas Aspect Ratio & Blur Background Sheet
+    // GIF & PNG Sticker Manager Sheet
+    if (showStickerSheet) {
+        val selected = state.stickers.find { it.id == state.selectedStickerId } ?: state.stickers.lastOrNull()
+        ModalBottomSheet(onDismissRequest = { showStickerSheet = false }, containerColor = EditorSurface) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("GIF & PNG Stickers", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Button(
+                        onClick = { stickerPicker.launch(arrayOf("image/gif", "image/png", "image/webp", "image/*")) },
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.Black)
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Add GIF/PNG", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                }
+                Text("Drag stickers directly on the preview. Animated GIFs loop seamlessly across 10-hour videos!", color = TextSecondary, fontSize = 11.sp)
+
+                if (state.stickers.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        state.stickers.forEach { st ->
+                            FilterChip(
+                                selected = st.id == selected?.id,
+                                onClick = { vm.selectSticker(st.id) },
+                                label = {
+                                    Text(
+                                        (if (st.isAnimatedGif) "GIF: " else "IMG: ") + st.displayName,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            )
+                        }
+                    }
+
+                    if (selected != null) {
+                        Text("Size: ${(selected.widthFraction * 100).toInt()}%", color = TextSecondary, fontSize = 12.sp)
+                        Slider(
+                            value = selected.widthFraction,
+                            onValueChange = { vm.updateStickerStyle(selected.id, it, selected.opacity) },
+                            valueRange = 0.10f..0.75f
+                        )
+                        Text("Opacity: ${(selected.opacity * 100).toInt()}%", color = TextSecondary, fontSize = 12.sp)
+                        Slider(
+                            value = selected.opacity,
+                            onValueChange = { vm.updateStickerStyle(selected.id, selected.widthFraction, it) },
+                            valueRange = 0.15f..1.0f
+                        )
+                        OutlinedButton(
+                            onClick = { vm.removeSticker(selected.id) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Remove Selected Sticker", color = Color(0xFFFB7185)) }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+            }
+        }
+    }
+
+    // Color Filter Sheet
+    if (showFilterSheet) {
+        ModalBottomSheet(onDismissRequest = { showFilterSheet = false }, containerColor = EditorSurface) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("Color Filters", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ColorFilterPreset.entries.forEach { preset ->
+                        FilterChip(
+                            selected = state.exportSettings.colorFilter == preset,
+                            onClick = { vm.updateExportSettings { it.copy(colorFilter = preset) } },
+                            label = { Text(preset.label) }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+            }
+        }
+    }
+
+    // Canvas Sheet
     if (showCanvasSheet) {
-        ModalBottomSheet(
-            onDismissRequest = { showCanvasSheet = false },
-            containerColor = EditorSurface
-        ) {
+        ModalBottomSheet(onDismissRequest = { showCanvasSheet = false }, containerColor = EditorSurface) {
             Column(
                 modifier = Modifier.fillMaxWidth().padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -423,24 +395,20 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel()) {
         }
     }
 
-    // Pro Text Overlay Sheet (Text + Color + Size + Background Pill)
+    // Text Sheet
     if (showTextSheet) {
         var textInput by remember { mutableStateOf(state.textOverlay?.text ?: "") }
-        var fontSize by remember { mutableFloatStateOf((state.textOverlay?.fontSizeSp ?: 44).toFloat()) }
+        var fontSize by remember { mutableFloatStateOf((state.textOverlay?.fontSizeSp ?: 46).toFloat()) }
         var selectedColor by remember { mutableStateOf(state.textOverlay?.colorHex ?: "#FFFFFF") }
         var showPill by remember { mutableStateOf(state.textOverlay?.showBackgroundPill ?: true) }
         val palette = listOf("#FFFFFF", "#FACC15", "#22D3EE", "#FB7185", "#4ADE80")
 
-        ModalBottomSheet(
-            onDismissRequest = { showTextSheet = false },
-            containerColor = EditorSurface
-        ) {
+        ModalBottomSheet(onDismissRequest = { showTextSheet = false }, containerColor = EditorSurface) {
             Column(
                 modifier = Modifier.fillMaxWidth().padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text("Title / Watermark Overlay", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                Text("Tip: Drag text directly on the preview to reposition.", color = TextSecondary, fontSize = 11.sp)
                 OutlinedTextField(
                     value = textInput,
                     onValueChange = { textInput = it },
@@ -448,10 +416,7 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel()) {
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     palette.forEach { hex ->
                         val c = Color(AndroidColor.parseColor(hex))
                         Box(
@@ -468,27 +433,16 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel()) {
                         )
                     }
                     Spacer(Modifier.weight(1f))
-                    FilterChip(
-                        selected = showPill,
-                        onClick = { showPill = !showPill },
-                        label = { Text("BG Box") }
-                    )
+                    FilterChip(selected = showPill, onClick = { showPill = !showPill }, label = { Text("BG Box") })
                 }
                 Text("Size: ${fontSize.toInt()}px", color = TextSecondary, fontSize = 12.sp)
-                Slider(value = fontSize, onValueChange = { fontSize = it }, valueRange = 24f..80f)
+                Slider(value = fontSize, onValueChange = { fontSize = it }, valueRange = 24f..84f)
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                    OutlinedButton(
-                        onClick = {
-                            vm.updateTextOverlay("")
-                            showTextSheet = false
-                        },
-                        modifier = Modifier.weight(1f)
-                    ) { Text("Remove") }
+                    OutlinedButton(onClick = { vm.updateTextOverlay(""); showTextSheet = false }, modifier = Modifier.weight(1f)) {
+                        Text("Remove")
+                    }
                     Button(
-                        onClick = {
-                            vm.updateTextOverlay(textInput, fontSize.toInt(), selectedColor, showPill)
-                            showTextSheet = false
-                        },
+                        onClick = { vm.updateTextOverlay(textInput, fontSize.toInt(), selectedColor, showPill); showTextSheet = false },
                         colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.Black),
                         modifier = Modifier.weight(1f)
                     ) { Text("Apply", fontWeight = FontWeight.Bold) }
@@ -498,19 +452,14 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel()) {
         }
     }
 
-    // Pro Trim Sheet (RangeSlider for long audio/video)
+    // Trim Sheet
     if (showTrimSheet) {
         val maxDur = (state.audioClip?.durationMs ?: state.visualClip?.durationMs ?: 10_000L).coerceAtLeast(1000L)
         val curStart = state.audioClip?.trimStartMs ?: state.visualClip?.trimStartMs ?: 0L
         val curEnd = state.audioClip?.trimEndMs ?: state.visualClip?.trimEndMs ?: maxDur
-        var sliderRange by remember(maxDur, curStart, curEnd) {
-            mutableStateOf(curStart.toFloat()..curEnd.toFloat())
-        }
+        var sliderRange by remember(maxDur, curStart, curEnd) { mutableStateOf(curStart.toFloat()..curEnd.toFloat()) }
 
-        ModalBottomSheet(
-            onDismissRequest = { showTrimSheet = false },
-            containerColor = EditorSurface
-        ) {
+        ModalBottomSheet(onDismissRequest = { showTrimSheet = false }, containerColor = EditorSurface) {
             Column(
                 modifier = Modifier.fillMaxWidth().padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -520,21 +469,10 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel()) {
                     Text("Start: ${formatTimecode(sliderRange.start.toLong())}", color = AccentCyan, fontSize = 13.sp)
                     Text("End: ${formatTimecode(sliderRange.endInclusive.toLong())}", color = AccentCyan, fontSize = 13.sp)
                 }
-                RangeSlider(
-                    value = sliderRange,
-                    onValueChange = { sliderRange = it },
-                    valueRange = 0f..maxDur.toFloat()
-                )
-                Text(
-                    "Final Duration: ${formatTimecode((sliderRange.endInclusive - sliderRange.start).toLong())}",
-                    color = TextSecondary,
-                    fontSize = 12.sp
-                )
+                RangeSlider(value = sliderRange, onValueChange = { sliderRange = it }, valueRange = 0f..maxDur.toFloat())
+                Text("Final Duration: ${formatTimecode((sliderRange.endInclusive - sliderRange.start).toLong())}", color = TextSecondary, fontSize = 12.sp)
                 Button(
-                    onClick = {
-                        vm.updateTrimRange(sliderRange.start.toLong(), sliderRange.endInclusive.toLong())
-                        showTrimSheet = false
-                    },
+                    onClick = { vm.updateTrimRange(sliderRange.start.toLong(), sliderRange.endInclusive.toLong()); showTrimSheet = false },
                     colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.Black),
                     modifier = Modifier.fillMaxWidth()
                 ) { Text("Apply Trim", fontWeight = FontWeight.Bold) }
@@ -543,19 +481,17 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel()) {
         }
     }
 
-    // Export Bottom Sheet
+    // Export Sheet
     if (showExportSheet) {
-        ModalBottomSheet(
-            onDismissRequest = { showExportSheet = false },
-            containerColor = EditorSurface
-        ) {
+        ModalBottomSheet(onDismissRequest = { showExportSheet = false }, containerColor = EditorSurface) {
             Column(
                 modifier = Modifier.fillMaxWidth().padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text("Fast Export Settings", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                 Text(
-                    "${state.exportSettings.targetWidth}×${state.exportSettings.targetHeight} • Zero-Reencode Stream Copy",
+                    "${state.exportSettings.targetWidth}×${state.exportSettings.targetHeight} • " +
+                        if (state.hasAnimatedGif) "GIF Base-Loop + Stream Copy" else "1-FPS Base-Loop + Stream Copy",
                     color = AccentCyan,
                     fontSize = 12.sp
                 )
@@ -583,15 +519,10 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel()) {
                     }
                 }
                 Button(
-                    onClick = {
-                        showExportSheet = false
-                        vm.startExport()
-                    },
+                    onClick = { showExportSheet = false; vm.startExport() },
                     colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.Black),
                     modifier = Modifier.fillMaxWidth().height(48.dp)
-                ) {
-                    Text("Start Instant Export", fontWeight = FontWeight.Bold)
-                }
+                ) { Text("Start Instant Export", fontWeight = FontWeight.Bold) }
                 Spacer(Modifier.height(16.dp))
             }
         }
@@ -607,22 +538,14 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel()) {
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(exp.stage, color = TextSecondary, fontSize = 13.sp)
-                        LinearProgressIndicator(
-                            progress = { exp.progressPercent / 100f },
-                            modifier = Modifier.fillMaxWidth(),
-                            color = AccentCyan
-                        )
+                        LinearProgressIndicator(progress = { exp.progressPercent / 100f }, modifier = Modifier.fillMaxWidth(), color = AccentCyan)
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Text("${exp.progressPercent}%", color = TextPrimary, fontWeight = FontWeight.Bold)
-                            if (exp.speedLabel.isNotBlank()) {
-                                Text("Speed: ${exp.speedLabel}", color = AccentCyan, fontWeight = FontWeight.SemiBold)
-                            }
+                            if (exp.speedLabel.isNotBlank()) Text("Speed: ${exp.speedLabel}", color = AccentCyan, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 },
-                confirmButton = {
-                    TextButton(onClick = { vm.cancelExport() }) { Text("Cancel", color = Color.Red) }
-                }
+                confirmButton = { TextButton(onClick = { vm.cancelExport() }) { Text("Cancel", color = Color.Red) } }
             )
         }
         is ExportState.Success -> {
@@ -657,11 +580,9 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel()) {
             AlertDialog(
                 onDismissRequest = { vm.dismissExportResult() },
                 containerColor = EditorCard,
-                title = { Text("Export Failed", color = Color.Red) },
+                title = { Text("Export Failed", color = Color(0xFFFB7185)) },
                 text = { Text(exp.message, color = TextPrimary, fontSize = 12.sp) },
-                confirmButton = {
-                    TextButton(onClick = { vm.dismissExportResult() }) { Text("OK") }
-                }
+                confirmButton = { TextButton(onClick = { vm.dismissExportResult() }) { Text("OK") } }
             )
         }
         ExportState.Idle -> {}

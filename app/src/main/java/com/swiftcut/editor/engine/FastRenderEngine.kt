@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.StatFs
 import android.provider.MediaStore
 import com.antonkarpenko.ffmpegkit.FFmpegKit
 import com.antonkarpenko.ffmpegkit.FFmpegKitConfig
@@ -18,6 +19,13 @@ import java.io.FileInputStream
 import java.util.Locale
 import kotlin.coroutines.resume
 
+/**
+ * SwiftCut Pro Base-Loop Baking Engine:
+ * - Animated GIFs, PNG Stickers, Blur BG, Color Filters, and Text are baked ONCE into a short
+ *   6-10s Base Loop (~1-5s total), then stream-copied (`-stream_loop -1 -c:v copy -c:a copy`)
+ *   against 10+ hours of audio in seconds!
+ * - Includes pre-export cache cleanup, free-space guard, and automatic hardware->software fallback.
+ */
 class FastRenderEngine(private val context: Context) {
 
     sealed class RenderOutcome {
@@ -29,6 +37,7 @@ class FastRenderEngine(private val context: Context) {
     suspend fun exportProject(
         visual: VisualClip?,
         audio: AudioClip?,
+        stickers: List<StickerOverlay>,
         textOverlay: TextOverlay?,
         settings: ExportSettings,
         onProgress: (stage: String, percent: Int, speed: String) -> Unit
@@ -37,18 +46,25 @@ class FastRenderEngine(private val context: Context) {
             return@withContext RenderOutcome.Failure("Select an image or video first.")
         }
 
+        cleanupOldCacheFiles()
+        val freeMb = getAvailableCacheMb()
+        if (freeMb in 1..150) {
+            return@withContext RenderOutcome.Failure("Low storage: only ${freeMb}MB free. Free up space and retry.")
+        }
+
         val startTime = System.currentTimeMillis()
         val safeName = settings.outputFileName.ifBlank { "SwiftCut_${System.currentTimeMillis()}" }
             .replace(Regex("[^a-zA-Z0-9._-]"), "_")
         val fileName = "$safeName.${settings.container.ext}"
 
-        val tempOutputFile = File(context.cacheDir, "export_$fileName")
+        val tempOutputFile = File(context.cacheDir, "swiftcut_export_$fileName")
         if (tempOutputFile.exists()) tempOutputFile.delete()
 
         val renderResult = when (visual.type) {
-            VisualType.STATIC_IMAGE -> exportStaticImageFast(
+            VisualType.STATIC_IMAGE -> exportStaticImageWithBaseLoop(
                 visual = visual,
                 audio = audio,
+                stickers = stickers,
                 textOverlay = textOverlay,
                 settings = settings,
                 outputFile = tempOutputFile,
@@ -58,6 +74,7 @@ class FastRenderEngine(private val context: Context) {
             VisualType.LOOP_VIDEO -> exportLoopVideoFast(
                 visual = visual,
                 audio = audio,
+                stickers = stickers,
                 textOverlay = textOverlay,
                 settings = settings,
                 outputFile = tempOutputFile,
@@ -82,7 +99,7 @@ class FastRenderEngine(private val context: Context) {
             return@withContext RenderOutcome.Failure("Export produced an empty file.")
         }
 
-        onProgress("Saving to Movies/SwiftCut...", 98, "")
+        onProgress("Saving to Movies/SwiftCut...", 97, "")
         val saved = saveToMediaStore(tempOutputFile, fileName, settings.container)
         tempOutputFile.delete()
 
@@ -97,47 +114,10 @@ class FastRenderEngine(private val context: Context) {
         )
     }
 
-    private fun saveToMediaStore(sourceFile: File, fileName: String, container: OutputContainer): Pair<String, Uri?>? {
-        val mimeType = if (container == OutputContainer.MKV) "video/x-matroska" else "video/mp4"
-        return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val values = ContentValues().apply {
-                    put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
-                    put(MediaStore.Video.Media.MIME_TYPE, mimeType)
-                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/SwiftCut")
-                    put(MediaStore.Video.Media.IS_PENDING, 1)
-                }
-                val resolver = context.contentResolver
-                val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
-                    ?: return null
-
-                resolver.openOutputStream(uri)?.use { out ->
-                    FileInputStream(sourceFile).use { input ->
-                        input.copyTo(out, bufferSize = 1024 * 256)
-                    }
-                } ?: return null
-
-                values.clear()
-                values.put(MediaStore.Video.Media.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
-                Pair("Movies/SwiftCut/$fileName", uri)
-            } else {
-                val dir = File(
-                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
-                    "SwiftCut"
-                ).apply { mkdirs() }
-                val dest = File(dir, fileName)
-                sourceFile.copyTo(dest, overwrite = true)
-                Pair(dest.absolutePath, Uri.fromFile(dest))
-            }
-        } catch (e: Exception) {
-            null
-        }
-    }
-
-    private suspend fun exportStaticImageFast(
+    private suspend fun exportStaticImageWithBaseLoop(
         visual: VisualClip,
         audio: AudioClip?,
+        stickers: List<StickerOverlay>,
         textOverlay: TextOverlay?,
         settings: ExportSettings,
         outputFile: File,
@@ -147,41 +127,97 @@ class FastRenderEngine(private val context: Context) {
             return RenderOutcome.Failure("Add an audio track to generate a long video from an image.")
         }
 
-        onProgress("Preparing 1-FPS base clip...", 5, "")
+        val hasGif = stickers.any { it.isAnimatedGif }
+        val baseFps = if (hasGif) 15 else 1
+        val baseDurSec = if (hasGif) 6 else 10
 
-        val imagePath = copySmallFileToCache(visual.uri, "cover_img.jpg")
+        onProgress(
+            if (hasGif) "Baking animated GIF base loop (${baseFps}fps)..." else "Preparing 1-FPS base loop...",
+            5,
+            ""
+        )
+
+        val imagePath = copySmallFileToCache(visual.uri, "swiftcut_cover_img.jpg")
             ?: return RenderOutcome.Failure("Could not read image file.")
 
-        val baseClip = File(context.cacheDir, "swiftcut_base_10s.mp4")
+        // Copy stickers/GIFs to cache so FFmpeg image2/gif demuxers read them reliably
+        val preparedStickers = stickers.mapIndexedNotNull { idx, st ->
+            val ext = if (st.isAnimatedGif) "gif" else "png"
+            val path = copySmallFileToCache(st.uri, "swiftcut_st_${idx}.$ext")
+            if (path != null) Pair(st, path) else null
+        }
+
+        val baseClip = File(context.cacheDir, "swiftcut_base_loop.mp4")
         val w = settings.targetWidth
         val h = settings.targetHeight
 
-        val drawtextFilter = buildDrawtextFilter(textOverlay)
-
-        // Build canvas filter (Blur BG, Black Bars, or Crop Fill)
-        val step1Cmd = if (settings.backgroundStyle == CanvasBackgroundStyle.BLUR) {
-            val postText = if (drawtextFilter != null) ",$drawtextFilter" else ""
-            val filterComplex = "[0:v]split=2[bg][fg];" +
-                "[bg]scale=$w:$h:force_original_aspect_ratio=increase,crop=$w:$h,boxblur=10:2[bgb];" +
-                "[fg]scale=$w:$h:force_original_aspect_ratio=decrease[fgs];" +
-                "[bgb][fgs]overlay=(W-w)/2:(H-h)/2$postText[vout]"
-            "-y -loop 1 -framerate 1 -i \"$imagePath\" -t 10 " +
-                "-filter_complex \"$filterComplex\" -map \"[vout]\" " +
-                "-c:v libx264 -tune stillimage -preset ultrafast -r 1 -g 10 -pix_fmt yuv420p -an \"${baseClip.absolutePath}\""
-        } else {
-            val baseScale = if (settings.backgroundStyle == CanvasBackgroundStyle.CROP_FILL) {
-                "scale=$w:$h:force_original_aspect_ratio=increase,crop=$w:$h"
+        val inputs = StringBuilder()
+        inputs.append("-loop 1 -framerate $baseFps -i \"$imagePath\" ")
+        preparedStickers.forEach { (st, path) ->
+            if (st.isAnimatedGif) {
+                inputs.append("-ignore_loop 0 -i \"$path\" ")
             } else {
-                "scale=$w:$h:force_original_aspect_ratio=decrease,pad=$w:$h:(ow-iw)/2:(oh-ih)/2:black"
+                inputs.append("-loop 1 -framerate $baseFps -i \"$path\" ")
             }
-            val fullVf = if (drawtextFilter != null) "$baseScale,$drawtextFilter" else baseScale
-            "-y -loop 1 -framerate 1 -i \"$imagePath\" -t 10 " +
-                "-vf \"$fullVf\" -c:v libx264 -tune stillimage -preset ultrafast " +
-                "-r 1 -g 10 -pix_fmt yuv420p -an \"${baseClip.absolutePath}\""
         }
 
-        val step1Res = runFfmpegAsync(step1Cmd, totalDurationMs = 10_000L) { pct, spd ->
-            onProgress("Encoding 10s base loop...", 5 + (pct * 0.15).toInt(), spd)
+        // Build unified filter_complex: Canvas -> Color Filter -> Stickers/GIFs -> Text
+        val fc = StringBuilder()
+        if (settings.backgroundStyle == CanvasBackgroundStyle.BLUR) {
+            fc.append("[0:v]split=2[bg][fg];")
+            fc.append("[bg]scale=$w:$h:force_original_aspect_ratio=increase,crop=$w:$h,boxblur=10:2[bgb];")
+            fc.append("[fg]scale=$w:$h:force_original_aspect_ratio=decrease[fgs];")
+            fc.append("[bgb][fgs]overlay=(W-w)/2:(H-h)/2[v0];")
+        } else if (settings.backgroundStyle == CanvasBackgroundStyle.CROP_FILL) {
+            fc.append("[0:v]scale=$w:$h:force_original_aspect_ratio=increase,crop=$w:$h[v0];")
+        } else {
+            fc.append("[0:v]scale=$w:$h:force_original_aspect_ratio=decrease,pad=$w:$h:(ow-iw)/2:(oh-ih)/2:black[v0];")
+        }
+
+        var currentTag = "[v0]"
+        val colorFilter = settings.colorFilter.ffmpegFilter
+        if (colorFilter != null) {
+            fc.append("$currentTag$colorFilter[vcol];")
+            currentTag = "[vcol]"
+        }
+
+        preparedStickers.forEachIndexed { idx, (st, _) ->
+            val inputIdx = idx + 1
+            val targetStW = (w * st.widthFraction).toInt().coerceAtLeast(32)
+            val stTag = "[st$idx]"
+            val nextTag = "[vst$idx]"
+            val alphaPart = if (st.opacity < 0.99f) {
+                ",format=rgba,colorchannelmixer=aa=${String.format(Locale.US, "%.2f", st.opacity)}"
+            } else {
+                ",format=rgba"
+            }
+            fc.append("[$inputIdx:v]scale=$targetStW:-1$alphaPart$stTag;")
+            val xExpr = "(W*${String.format(Locale.US, "%.3f", st.normalizedX)}-w/2)"
+            val yExpr = "(H*${String.format(Locale.US, "%.3f", st.normalizedY)}-h/2)"
+            fc.append("$currentTag${stTag}overlay=x=$xExpr:y=$yExpr:shortest=1$nextTag;")
+            currentTag = nextTag
+        }
+
+        val drawtext = buildDrawtextFilter(textOverlay)
+        if (drawtext != null) {
+            fc.append("$currentTag$drawtext[vout]")
+            currentTag = "[vout]"
+        } else {
+            // Trim trailing semicolon
+            if (fc.endsWith(";")) fc.deleteCharAt(fc.length - 1)
+        }
+
+        val tuneArg = if (hasGif) "" else "-tune stillimage"
+        val step1Cmd = "-y $inputs -t $baseDurSec " +
+            "-filter_complex \"$fc\" -map \"$currentTag\" " +
+            "-c:v libx264 $tuneArg -preset ultrafast -r $baseFps -g ${baseFps * 2} -pix_fmt yuv420p -an \"${baseClip.absolutePath}\""
+
+        val step1Res = runFfmpegWithFallback(step1Cmd, totalDurationMs = baseDurSec * 1000L) { pct, spd ->
+            onProgress(
+                if (hasGif) "Baking GIF & Stickers loop..." else "Encoding 1-FPS base loop...",
+                5 + (pct * 0.20).toInt(),
+                spd
+            )
         }
         if (step1Res !is RenderOutcome.Success) return step1Res
 
@@ -198,7 +234,7 @@ class FastRenderEngine(private val context: Context) {
             "-map 0:v:0 -map 1:a:0 -c:v copy $audioCodecArg -shortest $movFlags \"${outputFile.absolutePath}\""
 
         val step2Res = runFfmpegAsync(step2Cmd, totalDurationMs = targetDurMs) { pct, spd ->
-            onProgress("Instant Stream-Copy Muxing...", 20 + (pct * 0.75).toInt(), spd)
+            onProgress("Instant Stream-Copy Muxing...", 25 + (pct * 0.70).toInt(), spd)
         }
 
         baseClip.delete()
@@ -208,6 +244,7 @@ class FastRenderEngine(private val context: Context) {
     private suspend fun exportLoopVideoFast(
         visual: VisualClip,
         audio: AudioClip?,
+        stickers: List<StickerOverlay>,
         textOverlay: TextOverlay?,
         settings: ExportSettings,
         outputFile: File,
@@ -225,16 +262,62 @@ class FastRenderEngine(private val context: Context) {
         var loopSourcePath = videoInput
         var tempPreparedLoop: File? = null
 
-        val drawtextFilter = buildDrawtextFilter(textOverlay)
-        if (drawtextFilter != null) {
-            onProgress("Baking overlay on short loop...", 10, "")
+        val needsBake = stickers.isNotEmpty() ||
+            (textOverlay != null && textOverlay.text.isNotBlank()) ||
+            settings.colorFilter != ColorFilterPreset.NONE
+
+        if (needsBake) {
+            onProgress("Baking effects onto short loop...", 10, "")
             val prepared = File(context.cacheDir, "swiftcut_prepared_loop.mp4")
-            val bakeCmd = "-y -i \"$videoInput\" " +
-                "-vf \"$drawtextFilter\" " +
+            val preparedStickers = stickers.mapIndexedNotNull { idx, st ->
+                val ext = if (st.isAnimatedGif) "gif" else "png"
+                val path = copySmallFileToCache(st.uri, "swiftcut_vst_${idx}.$ext")
+                if (path != null) Pair(st, path) else null
+            }
+
+            val inputs = StringBuilder("-i \"$videoInput\" ")
+            preparedStickers.forEach { (st, path) ->
+                if (st.isAnimatedGif) inputs.append("-ignore_loop 0 -i \"$path\" ")
+                else inputs.append("-i \"$path\" ")
+            }
+
+            val fc = StringBuilder()
+            var currentTag = "[0:v]"
+            val colorFilter = settings.colorFilter.ffmpegFilter
+            if (colorFilter != null) {
+                fc.append("$currentTag$colorFilter[vcol];")
+                currentTag = "[vcol]"
+            }
+
+            preparedStickers.forEachIndexed { idx, (st, _) ->
+                val inputIdx = idx + 1
+                val stTag = "[st$idx]"
+                val nextTag = "[vst$idx]"
+                val alphaPart = if (st.opacity < 0.99f) {
+                    "format=rgba,colorchannelmixer=aa=${String.format(Locale.US, "%.2f", st.opacity)}"
+                } else {
+                    "format=rgba"
+                }
+                fc.append("[$inputIdx:v]scale=iw*${String.format(Locale.US, "%.2f", st.widthFraction * 2f)}:-1,$alphaPart$stTag;")
+                val xExpr = "(W*${String.format(Locale.US, "%.3f", st.normalizedX)}-w/2)"
+                val yExpr = "(H*${String.format(Locale.US, "%.3f", st.normalizedY)}-h/2)"
+                fc.append("$currentTag${stTag}overlay=x=$xExpr:y=$yExpr:shortest=1$nextTag;")
+                currentTag = nextTag
+            }
+
+            val drawtext = buildDrawtextFilter(textOverlay)
+            if (drawtext != null) {
+                fc.append("$currentTag$drawtext[vout]")
+                currentTag = "[vout]"
+            } else if (fc.endsWith(";")) {
+                fc.deleteCharAt(fc.length - 1)
+            }
+
+            val bakeCmd = "-y $inputs -filter_complex \"$fc\" -map \"$currentTag\" " +
                 "-c:v h264_mediacodec -b:v 4M -pix_fmt yuv420p -an \"${prepared.absolutePath}\""
 
-            val bakeRes = runFfmpegAsync(bakeCmd, totalDurationMs = visual.durationMs.coerceAtLeast(1000L)) { pct, spd ->
-                onProgress("Baking overlay on short loop...", 10 + (pct * 0.25).toInt(), spd)
+            val bakeRes = runFfmpegWithFallback(bakeCmd, totalDurationMs = visual.durationMs.coerceAtLeast(1000L)) { pct, spd ->
+                onProgress("Baking effects onto short loop...", 10 + (pct * 0.25).toInt(), spd)
             }
             if (bakeRes !is RenderOutcome.Success) return bakeRes
             loopSourcePath = prepared.absolutePath
@@ -284,6 +367,78 @@ class FastRenderEngine(private val context: Context) {
 
         return runFfmpegAsync(cmd, totalDurationMs = (visual.trimEndMs - visual.trimStartMs).coerceAtLeast(1000L)) { pct, spd ->
             onProgress("Lossless Stream Copy...", (pct * 0.95).toInt(), spd)
+        }
+    }
+
+    private suspend fun runFfmpegWithFallback(
+        command: String,
+        totalDurationMs: Long,
+        onProgress: (Int, String) -> Unit
+    ): RenderOutcome {
+        val primary = runFfmpegAsync(command, totalDurationMs, onProgress)
+        if (primary is RenderOutcome.Failure && command.contains("h264_mediacodec")) {
+            val swCmd = command
+                .replace("-c:v h264_mediacodec -b:v 4M", "-c:v libx264 -preset ultrafast -crf 23")
+                .replace("h264_mediacodec", "libx264 -preset ultrafast")
+            return runFfmpegAsync(swCmd, totalDurationMs, onProgress)
+        }
+        return primary
+    }
+
+    private fun saveToMediaStore(sourceFile: File, fileName: String, container: OutputContainer): Pair<String, Uri?>? {
+        val mimeType = if (container == OutputContainer.MKV) "video/x-matroska" else "video/mp4"
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
+                    put(MediaStore.Video.Media.MIME_TYPE, mimeType)
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/SwiftCut")
+                    put(MediaStore.Video.Media.IS_PENDING, 1)
+                }
+                val resolver = context.contentResolver
+                val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: return null
+
+                resolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(sourceFile).use { input ->
+                        input.copyTo(out, bufferSize = 1024 * 256)
+                    }
+                } ?: return null
+
+                values.clear()
+                values.put(MediaStore.Video.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                Pair("Movies/SwiftCut/$fileName", uri)
+            } else {
+                val dir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+                    "SwiftCut"
+                ).apply { mkdirs() }
+                val dest = File(dir, fileName)
+                sourceFile.copyTo(dest, overwrite = true)
+                Pair(dest.absolutePath, Uri.fromFile(dest))
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun cleanupOldCacheFiles() {
+        runCatching {
+            context.cacheDir.listFiles()?.forEach { file ->
+                if (file.name.startsWith("swiftcut_")) {
+                    file.delete()
+                }
+            }
+        }
+    }
+
+    private fun getAvailableCacheMb(): Long {
+        return try {
+            val stat = StatFs(context.cacheDir.absolutePath)
+            stat.availableBytes / (1024L * 1024L)
+        } catch (_: Exception) {
+            -1L
         }
     }
 
@@ -361,7 +516,7 @@ class FastRenderEngine(private val context: Context) {
                         ReturnCode.isCancel(rc) -> cont.resume(RenderOutcome.Cancelled)
                         else -> cont.resume(
                             RenderOutcome.Failure(
-                                completedSession.failStackTrace ?: completedSession.output?.takeLast(400) ?: "FFmpeg failed ($rc)"
+                                completedSession.failStackTrace ?: completedSession.output?.takeLast(450) ?: "FFmpeg failed ($rc)"
                             )
                         )
                     }
