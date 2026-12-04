@@ -1,0 +1,6 @@
+<resources>
+    <style name="Theme.SwiftCut" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#FF0A0A0D</item>
+        <item name="android:navigationBarColor">#FF0A0A0D</item>
+    </style>
+</resources>
