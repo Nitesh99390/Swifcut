@@ -1,8 +1,11 @@
 package com.swiftcut.editor.engine
 
+import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
+import android.provider.MediaStore
 import com.antonkarpenko.ffmpegkit.FFmpegKit
 import com.antonkarpenko.ffmpegkit.FFmpegKitConfig
 import com.antonkarpenko.ffmpegkit.ReturnCode
@@ -16,6 +19,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileInputStream
 import java.util.Locale
 import kotlin.coroutines.resume
 
@@ -39,22 +43,21 @@ class FastRenderEngine(private val context: Context) {
         }
 
         val startTime = System.currentTimeMillis()
-        val outputDir = File(
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
-            "SwiftCut"
-        ).apply { mkdirs() }
-
         val safeName = settings.outputFileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-        val outputFile = File(outputDir, "$safeName.${settings.container.ext}")
+        val fileName = "$safeName.${settings.container.ext}"
 
-        when (visual.type) {
+        // Write to app cache first (100% writable on Android 10-15 Scoped Storage),
+        // then publish cleanly to MediaStore (Movies/SwiftCut) so Gallery & My Files see it instantly.
+        val tempOutputFile = File(context.cacheDir, "export_$fileName")
+        if (tempOutputFile.exists()) tempOutputFile.delete()
+
+        val renderResult = when (visual.type) {
             VisualType.STATIC_IMAGE -> exportStaticImageFast(
                 visual = visual,
                 audio = audio,
                 textOverlay = textOverlay,
                 settings = settings,
-                outputFile = outputFile,
-                startTime = startTime,
+                outputFile = tempOutputFile,
                 onProgress = onProgress
             )
 
@@ -63,8 +66,7 @@ class FastRenderEngine(private val context: Context) {
                 audio = audio,
                 textOverlay = textOverlay,
                 settings = settings,
-                outputFile = outputFile,
-                startTime = startTime,
+                outputFile = tempOutputFile,
                 onProgress = onProgress
             )
 
@@ -72,10 +74,69 @@ class FastRenderEngine(private val context: Context) {
                 visual = visual,
                 audio = audio,
                 settings = settings,
-                outputFile = outputFile,
-                startTime = startTime,
+                outputFile = tempOutputFile,
                 onProgress = onProgress
             )
+        }
+
+        if (renderResult !is RenderOutcome.Success) {
+            tempOutputFile.delete()
+            return@withContext renderResult
+        }
+
+        if (!tempOutputFile.exists() || tempOutputFile.length() == 0L) {
+            return@withContext RenderOutcome.Failure("Export produced an empty file.")
+        }
+
+        onProgress("Saving to Movies/SwiftCut...", 98, "")
+        val savedDisplayPath = saveToMediaStore(tempOutputFile, fileName, settings.container)
+        tempOutputFile.delete()
+
+        if (savedDisplayPath == null) {
+            return@withContext RenderOutcome.Failure("Rendered OK, but failed to save to Gallery/Movies.")
+        }
+
+        RenderOutcome.Success(
+            outputPath = savedDisplayPath,
+            elapsedSec = (System.currentTimeMillis() - startTime) / 1000.0
+        )
+    }
+
+    private fun saveToMediaStore(sourceFile: File, fileName: String, container: OutputContainer): String? {
+        val mimeType = if (container == OutputContainer.MKV) "video/x-matroska" else "video/mp4"
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
+                    put(MediaStore.Video.Media.MIME_TYPE, mimeType)
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/SwiftCut")
+                    put(MediaStore.Video.Media.IS_PENDING, 1)
+                }
+                val resolver = context.contentResolver
+                val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: return null
+
+                resolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(sourceFile).use { input ->
+                        input.copyTo(out, bufferSize = 1024 * 256)
+                    }
+                } ?: return null
+
+                values.clear()
+                values.put(MediaStore.Video.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                "Movies/SwiftCut/$fileName"
+            } else {
+                val dir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+                    "SwiftCut"
+                ).apply { mkdirs() }
+                val dest = File(dir, fileName)
+                sourceFile.copyTo(dest, overwrite = true)
+                dest.absolutePath
+            }
+        } catch (e: Exception) {
+            null
         }
     }
 
@@ -85,7 +146,6 @@ class FastRenderEngine(private val context: Context) {
         textOverlay: TextOverlay?,
         settings: ExportSettings,
         outputFile: File,
-        startTime: Long,
         onProgress: (String, Int, String) -> Unit
     ): RenderOutcome {
         if (audio == null) {
@@ -133,17 +193,11 @@ class FastRenderEngine(private val context: Context) {
             "-map 0:v:0 -map 1:a:0 -c:v copy $audioCodecArg -shortest $movFlags \"${outputFile.absolutePath}\""
 
         val step2Res = runFfmpegAsync(step2Cmd, totalDurationMs = targetDurMs) { pct, spd ->
-            onProgress("Instant Stream-Copy Muxing...", 20 + (pct * 0.80).toInt(), spd)
+            onProgress("Instant Stream-Copy Muxing...", 20 + (pct * 0.75).toInt(), spd)
         }
 
         baseClip.delete()
-        return when (step2Res) {
-            is RenderOutcome.Success -> RenderOutcome.Success(
-                outputPath = outputFile.absolutePath,
-                elapsedSec = (System.currentTimeMillis() - startTime) / 1000.0
-            )
-            else -> step2Res
-        }
+        return step2Res
     }
 
     private suspend fun exportLoopVideoFast(
@@ -152,7 +206,6 @@ class FastRenderEngine(private val context: Context) {
         textOverlay: TextOverlay?,
         settings: ExportSettings,
         outputFile: File,
-        startTime: Long,
         onProgress: (String, Int, String) -> Unit
     ): RenderOutcome {
         if (audio == null) {
@@ -195,17 +248,11 @@ class FastRenderEngine(private val context: Context) {
             "-map 0:v:0 -map 1:a:0 -c:v copy $audioCodecArg -shortest $movFlags \"${outputFile.absolutePath}\""
 
         val res = runFfmpegAsync(muxCmd, totalDurationMs = targetDurMs) { pct, spd ->
-            onProgress("Instant Stream-Copy Loop Muxing...", 35 + (pct * 0.65).toInt(), spd)
+            onProgress("Instant Stream-Copy Loop Muxing...", 35 + (pct * 0.60).toInt(), spd)
         }
 
         tempPreparedLoop?.delete()
-        return when (res) {
-            is RenderOutcome.Success -> RenderOutcome.Success(
-                outputPath = outputFile.absolutePath,
-                elapsedSec = (System.currentTimeMillis() - startTime) / 1000.0
-            )
-            else -> res
-        }
+        return res
     }
 
     private suspend fun exportStandardVideoFast(
@@ -213,7 +260,6 @@ class FastRenderEngine(private val context: Context) {
         audio: AudioClip?,
         settings: ExportSettings,
         outputFile: File,
-        startTime: Long,
         onProgress: (String, Int, String) -> Unit
     ): RenderOutcome {
         val videoInput = resolveDirectSafPath(visual.uri)
@@ -233,16 +279,8 @@ class FastRenderEngine(private val context: Context) {
             "-y -ss $startSec -t $durSec -i \"$videoInput\" -c copy $movFlags \"${outputFile.absolutePath}\""
         }
 
-        val res = runFfmpegAsync(cmd, totalDurationMs = (visual.trimEndMs - visual.trimStartMs).coerceAtLeast(1000L)) { pct, spd ->
-            onProgress("Lossless Stream Copy...", pct, spd)
-        }
-
-        return when (res) {
-            is RenderOutcome.Success -> RenderOutcome.Success(
-                outputPath = outputFile.absolutePath,
-                elapsedSec = (System.currentTimeMillis() - startTime) / 1000.0
-            )
-            else -> res
+        return runFfmpegAsync(cmd, totalDurationMs = (visual.trimEndMs - visual.trimStartMs).coerceAtLeast(1000L)) { pct, spd ->
+            onProgress("Lossless Stream Copy...", (pct * 0.95).toInt(), spd)
         }
     }
 

@@ -1,6 +1,10 @@
 package com.swiftcut.editor
 
 import android.Manifest
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
@@ -175,24 +179,36 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel()) {
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Icon(
-                            imageVector = if (state.visualClip != null) Icons.Default.Image else Icons.Default.MovieCreation,
-                            contentDescription = null,
-                            tint = if (state.visualClip != null) AccentCyan else TextSecondary,
-                            modifier = Modifier.size(48.dp)
+                    val previewBitmap = remember(state.visualClip?.uri) {
+                        state.visualClip?.uri?.let { uri ->
+                            runCatching {
+                                val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
+                                context.contentResolver.openInputStream(uri)?.use {
+                                    BitmapFactory.decodeStream(it, null, opts)?.asImageBitmap()
+                                }
+                            }.getOrNull()
+                        }
+                    }
+                    if (previewBitmap != null) {
+                        Image(
+                            bitmap = previewBitmap,
+                            contentDescription = "Preview",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
                         )
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            text = state.visualClip?.displayName ?: "Add Image, Loop Video, or Clip",
-                            color = TextPrimary,
-                            fontSize = 14.sp
-                        )
-                        if (state.audioClip != null) {
+                    } else {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(
+                                imageVector = Icons.Default.MovieCreation,
+                                contentDescription = null,
+                                tint = TextSecondary,
+                                modifier = Modifier.size(48.dp)
+                            )
+                            Spacer(Modifier.height(8.dp))
                             Text(
-                                text = "Audio Ready: ${formatTimecode(state.audioClip!!.durationMs)}",
-                                color = TrackAudioAmber,
-                                fontSize = 12.sp
+                                text = "Add Image, Loop Video, or Clip",
+                                color = TextPrimary,
+                                fontSize = 14.sp
                             )
                         }
                     }
