@@ -632,8 +632,7 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel()) {
                 title = { Text("Export Complete!", color = AccentCyan) },
                 text = {
                     Text(
-                        "Saved in ${String.format(Locale.US, "%.1f", exp.elapsedSeconds)} seconds!
-Location: ${exp.outputPath}",
+                        "Saved in ${String.format(Locale.US, "%.1f", exp.elapsedSeconds)} seconds! — Location: ${exp.outputPath}",
                         color = TextPrimary,
                         fontSize = 13.sp
                     )
