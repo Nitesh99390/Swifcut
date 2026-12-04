@@ -1,3 +1,5 @@
--keep class com.antonkarpenko.ffmpegkit.** { *; }
--dontwarn com.antonkarpenko.ffmpegkit.**
+-keep class com.antonkarpenko.** { *; }
+-keepclassmembers class com.antonkarpenko.** { *; }
+-dontwarn com.antonkarpenko.**
 -keep class com.swiftcut.editor.model.** { *; }
+-keepattributes Signature,InnerClasses,EnclosingMethod

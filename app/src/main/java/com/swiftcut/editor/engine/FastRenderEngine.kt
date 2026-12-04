@@ -162,7 +162,7 @@ class FastRenderEngine(private val context: Context) {
         val step1Cmd = if (settings.backgroundStyle == CanvasBackgroundStyle.BLUR) {
             val postText = if (drawtextFilter != null) ",$drawtextFilter" else ""
             val filterComplex = "[0:v]split=2[bg][fg];" +
-                "[bg]scale=$w:$h:force_original_aspect_ratio=increase,crop=$w:$h,boxblur=25:5[bgb];" +
+                "[bg]scale=$w:$h:force_original_aspect_ratio=increase,crop=$w:$h,boxblur=10:2[bgb];" +
                 "[fg]scale=$w:$h:force_original_aspect_ratio=decrease[fgs];" +
                 "[bgb][fgs]overlay=(W-w)/2:(H-h)/2$postText[vout]"
             "-y -loop 1 -framerate 1 -i \"$imagePath\" -t 10 " +

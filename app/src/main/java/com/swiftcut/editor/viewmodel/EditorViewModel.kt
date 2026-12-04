@@ -27,6 +27,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     val uiState: StateFlow<EditorUiState> = _uiState.asStateFlow()
 
     private var exportJob: Job? = null
+    private var lastNotifUpdateMs: Long = 0L
 
     fun selectVisualMedia(uri: Uri, type: VisualType) {
         viewModelScope.launch {
@@ -150,47 +151,58 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         if (state.exportState is ExportState.Running) return
 
         exportJob = viewModelScope.launch {
-            _uiState.update { it.copy(exportState = ExportState.Running("Starting fast export...", 0)) }
-            updateForegroundNotification("Starting fast export...", 0)
+            try {
+                _uiState.update { it.copy(exportState = ExportState.Running("Starting fast export...", 0)) }
+                startForegroundServiceSafe("Starting fast export...", 0)
 
-            val outcome = renderEngine.exportProject(
-                visual = state.visualClip,
-                audio = state.audioClip,
-                textOverlay = state.textOverlay,
-                settings = state.exportSettings,
-                onProgress = { stage, pct, speed ->
-                    _uiState.update {
-                        it.copy(exportState = ExportState.Running(stage, pct, speed))
+                val outcome = renderEngine.exportProject(
+                    visual = state.visualClip,
+                    audio = state.audioClip,
+                    textOverlay = state.textOverlay,
+                    settings = state.exportSettings,
+                    onProgress = { stage, pct, speed ->
+                        _uiState.update {
+                            it.copy(exportState = ExportState.Running(stage, pct, speed))
+                        }
+                        val now = System.currentTimeMillis()
+                        if (now - lastNotifUpdateMs >= 500L || pct >= 98) {
+                            lastNotifUpdateMs = now
+                            ExportForegroundService.updateProgressNotification(getApplication(), stage, pct)
+                        }
                     }
-                    updateForegroundNotification(stage, pct)
-                }
-            )
+                )
 
-            stopForegroundService()
+                stopForegroundServiceSafe()
 
-            _uiState.update {
-                when (outcome) {
-                    is FastRenderEngine.RenderOutcome.Success ->
-                        it.copy(
-                            exportState = ExportState.Success(
-                                outputPath = outcome.outputPath,
-                                contentUri = outcome.contentUri,
-                                elapsedSeconds = outcome.elapsedSec
+                _uiState.update {
+                    when (outcome) {
+                        is FastRenderEngine.RenderOutcome.Success ->
+                            it.copy(
+                                exportState = ExportState.Success(
+                                    outputPath = outcome.outputPath,
+                                    contentUri = outcome.contentUri,
+                                    elapsedSeconds = outcome.elapsedSec
+                                )
                             )
-                        )
-                    is FastRenderEngine.RenderOutcome.Failure ->
-                        it.copy(exportState = ExportState.Error(outcome.reason))
-                    FastRenderEngine.RenderOutcome.Cancelled ->
-                        it.copy(exportState = ExportState.Idle)
+                        is FastRenderEngine.RenderOutcome.Failure ->
+                            it.copy(exportState = ExportState.Error(outcome.reason))
+                        FastRenderEngine.RenderOutcome.Cancelled ->
+                            it.copy(exportState = ExportState.Idle)
+                    }
+                }
+            } catch (t: Throwable) {
+                stopForegroundServiceSafe()
+                _uiState.update {
+                    it.copy(exportState = ExportState.Error("Export error: ${t.javaClass.simpleName}: ${t.message}"))
                 }
             }
         }
     }
 
     fun cancelExport() {
-        renderEngine.cancelAll()
+        runCatching { renderEngine.cancelAll() }
         exportJob?.cancel()
-        stopForegroundService()
+        stopForegroundServiceSafe()
         _uiState.update { it.copy(exportState = ExportState.Idle) }
     }
 
@@ -198,18 +210,22 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(exportState = ExportState.Idle) }
     }
 
-    private fun updateForegroundNotification(stage: String, progress: Int) {
-        val app = getApplication<Application>()
-        val intent = Intent(app, ExportForegroundService::class.java).apply {
-            putExtra(ExportForegroundService.EXTRA_STAGE, stage)
-            putExtra(ExportForegroundService.EXTRA_PROGRESS, progress)
+    private fun startForegroundServiceSafe(stage: String, progress: Int) {
+        runCatching {
+            val app = getApplication<Application>()
+            val intent = Intent(app, ExportForegroundService::class.java).apply {
+                putExtra(ExportForegroundService.EXTRA_STAGE, stage)
+                putExtra(ExportForegroundService.EXTRA_PROGRESS, progress)
+            }
+            ContextCompat.startForegroundService(app, intent)
         }
-        ContextCompat.startForegroundService(app, intent)
     }
 
-    private fun stopForegroundService() {
-        val app = getApplication<Application>()
-        app.stopService(Intent(app, ExportForegroundService::class.java))
+    private fun stopForegroundServiceSafe() {
+        runCatching {
+            val app = getApplication<Application>()
+            app.stopService(Intent(app, ExportForegroundService::class.java))
+        }
     }
 
     private suspend fun probeDurationMs(uri: Uri): Long = withContext(Dispatchers.IO) {
