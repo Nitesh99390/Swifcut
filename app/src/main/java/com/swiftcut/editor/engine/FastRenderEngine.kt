@@ -19,19 +19,6 @@ import java.io.File
 import java.util.Locale
 import kotlin.coroutines.resume
 
-/**
- * FastRenderEngine: Engineered specifically so 10-hour videos export in seconds.
- *
- * Core strategy:
- *  - ZERO full-file temp copying for large audio/video (uses direct SAF protocol).
- *  - Static Image + 10hr Audio:
- *      Step 1 (~0.5s): Encode a tiny 10s 1-FPS H.264 base clip (with optional text overlay baked once).
- *      Step 2 (~5-15s): Stream-loop base clip with `-c:v copy` + `-c:a copy` (zero re-encoding!).
- *  - Looping Video + 10hr Audio:
- *      Stream-loop directly with `-c:v copy` (or encode short base loop once if text overlay added).
- *  - Standard Video Trim:
- *      Lossless keyframe-aligned `-c copy` cut.
- */
 class FastRenderEngine(private val context: Context) {
 
     sealed class RenderOutcome {
@@ -107,7 +94,6 @@ class FastRenderEngine(private val context: Context) {
 
         onProgress("Preparing 1-FPS base clip...", 5, "")
 
-        // Images are tiny (a few MB) — copy to cache so image2 demuxer reads cleanly
         val imagePath = copySmallFileToCache(visual.uri, "cover_img.jpg")
             ?: return RenderOutcome.Failure("Could not read image file.")
 
@@ -115,7 +101,6 @@ class FastRenderEngine(private val context: Context) {
         val w = settings.resolution.width
         val h = settings.resolution.height
 
-        // Scale + pad to exact target aspect ratio, optionally bake text once into the 10s loop
         val vfChain = buildString {
             append("scale=$w:$h:force_original_aspect_ratio=decrease,pad=$w:$h:(ow-iw)/2:(oh-ih)/2:black")
             if (textOverlay != null && textOverlay.text.isNotBlank()) {
@@ -126,17 +111,15 @@ class FastRenderEngine(private val context: Context) {
             }
         }
 
-        // Step 1: Tiny 10-second 1 FPS H.264 clip (~0.5 seconds to encode!)
-        val step1Cmd = "-y -loop 1 -framerate 1 -i "$imagePath" -t 10 " +
-            "-vf "$vfChain" -c:v libx264 -tune stillimage -preset ultrafast " +
-            "-r 1 -g 10 -pix_fmt yuv420p -an "${baseClip.absolutePath}""
+        val step1Cmd = "-y -loop 1 -framerate 1 -i \"$imagePath\" -t 10 " +
+            "-vf \"$vfChain\" -c:v libx264 -tune stillimage -preset ultrafast " +
+            "-r 1 -g 10 -pix_fmt yuv420p -an \"${baseClip.absolutePath}\""
 
         val step1Res = runFfmpegAsync(step1Cmd, totalDurationMs = 10_000L) { pct, spd ->
             onProgress("Encoding 10s base loop...", 5 + (pct * 0.15).toInt(), spd)
         }
         if (step1Res !is RenderOutcome.Success) return step1Res
 
-        // Step 2: Zero-reencode stream loop muxing for 10+ hours in seconds!
         val audioInput = resolveDirectSafPath(audio.uri)
             ?: return RenderOutcome.Failure("Could not access audio file via SAF.")
 
@@ -145,9 +128,9 @@ class FastRenderEngine(private val context: Context) {
         val trimArgs = buildAudioTrimArgs(audio)
         val movFlags = if (settings.container == OutputContainer.MP4) "-movflags +faststart" else ""
 
-        val step2Cmd = "-y -stream_loop -1 -i "${baseClip.absolutePath}" " +
-            "$trimArgs -i "$audioInput" " +
-            "-map 0:v:0 -map 1:a:0 -c:v copy $audioCodecArg -shortest $movFlags "${outputFile.absolutePath}""
+        val step2Cmd = "-y -stream_loop -1 -i \"${baseClip.absolutePath}\" " +
+            "$trimArgs -i \"$audioInput\" " +
+            "-map 0:v:0 -map 1:a:0 -c:v copy $audioCodecArg -shortest $movFlags \"${outputFile.absolutePath}\""
 
         val step2Res = runFfmpegAsync(step2Cmd, totalDurationMs = targetDurMs) { pct, spd ->
             onProgress("Instant Stream-Copy Muxing...", 20 + (pct * 0.80).toInt(), spd)
@@ -184,16 +167,15 @@ class FastRenderEngine(private val context: Context) {
         var loopSourcePath = videoInput
         var tempPreparedLoop: File? = null
 
-        // If user added text overlay, render ONLY the short base loop once (~2-3s)
         if (textOverlay != null && textOverlay.text.isNotBlank()) {
             onProgress("Baking overlay on short loop...", 10, "")
             val prepared = File(context.cacheDir, "swiftcut_prepared_loop.mp4")
             val escaped = escapeDrawtext(textOverlay.text)
             val xExpr = "(w*${textOverlay.normalizedX}-text_w/2)"
             val yExpr = "(h*${textOverlay.normalizedY}-text_h/2)"
-            val bakeCmd = "-y -i "$videoInput" " +
-                "-vf "drawtext=text='$escaped':fontcolor=${textOverlay.colorHex}:fontsize=${textOverlay.fontSizeSp}:x=$xExpr:y=$yExpr:box=1:boxcolor=black@0.45:boxborderw=10" " +
-                "-c:v h264_mediacodec -b:v 4M -pix_fmt yuv420p -an "${prepared.absolutePath}""
+            val bakeCmd = "-y -i \"$videoInput\" " +
+                "-vf \"drawtext=text='$escaped':fontcolor=${textOverlay.colorHex}:fontsize=${textOverlay.fontSizeSp}:x=$xExpr:y=$yExpr:box=1:boxcolor=black@0.45:boxborderw=10\" " +
+                "-c:v h264_mediacodec -b:v 4M -pix_fmt yuv420p -an \"${prepared.absolutePath}\""
 
             val bakeRes = runFfmpegAsync(bakeCmd, totalDurationMs = visual.durationMs.coerceAtLeast(1000L)) { pct, spd ->
                 onProgress("Baking overlay on short loop...", 10 + (pct * 0.25).toInt(), spd)
@@ -208,9 +190,9 @@ class FastRenderEngine(private val context: Context) {
         val trimArgs = buildAudioTrimArgs(audio)
         val movFlags = if (settings.container == OutputContainer.MP4) "-movflags +faststart" else ""
 
-        val muxCmd = "-y -stream_loop -1 -i "$loopSourcePath" " +
-            "$trimArgs -i "$audioInput" " +
-            "-map 0:v:0 -map 1:a:0 -c:v copy $audioCodecArg -shortest $movFlags "${outputFile.absolutePath}""
+        val muxCmd = "-y -stream_loop -1 -i \"$loopSourcePath\" " +
+            "$trimArgs -i \"$audioInput\" " +
+            "-map 0:v:0 -map 1:a:0 -c:v copy $audioCodecArg -shortest $movFlags \"${outputFile.absolutePath}\""
 
         val res = runFfmpegAsync(muxCmd, totalDurationMs = targetDurMs) { pct, spd ->
             onProgress("Instant Stream-Copy Loop Muxing...", 35 + (pct * 0.65).toInt(), spd)
@@ -245,11 +227,10 @@ class FastRenderEngine(private val context: Context) {
             val audioInput = resolveDirectSafPath(audio.uri)
                 ?: return RenderOutcome.Failure("Could not access audio file.")
             val audioCodecArg = resolveAudioCodecArg(audio, settings.container)
-            "-y -ss $startSec -t $durSec -i "$videoInput" -i "$audioInput" " +
-                "-map 0:v:0 -map 1:a:0 -c:v copy $audioCodecArg -shortest $movFlags "${outputFile.absolutePath}""
+            "-y -ss $startSec -t $durSec -i \"$videoInput\" -i \"$audioInput\" " +
+                "-map 0:v:0 -map 1:a:0 -c:v copy $audioCodecArg -shortest $movFlags \"${outputFile.absolutePath}\""
         } else {
-            // Pure lossless trim in seconds
-            "-y -ss $startSec -t $durSec -i "$videoInput" -c copy $movFlags "${outputFile.absolutePath}""
+            "-y -ss $startSec -t $durSec -i \"$videoInput\" -c copy $movFlags \"${outputFile.absolutePath}\""
         }
 
         val res = runFfmpegAsync(cmd, totalDurationMs = (visual.trimEndMs - visual.trimStartMs).coerceAtLeast(1000L)) { pct, spd ->
@@ -269,9 +250,9 @@ class FastRenderEngine(private val context: Context) {
         val mime = audio.mimeType.lowercase(Locale.US)
         val isMp4SafeAudio = mime.contains("mp4") || mime.contains("aac") || mime.contains("m4a")
         return when {
-            container == OutputContainer.MKV -> "-c:a copy" // MKV accepts MP3, Opus, AAC losslessly
-            isMp4SafeAudio -> "-c:a copy"                   // Instant copy in MP4
-            else -> "-c:a aac -b:a 128k"                    // Safe AAC transcode for MP4
+            container == OutputContainer.MKV -> "-c:a copy"
+            isMp4SafeAudio -> "-c:a copy"
+            else -> "-c:a aac -b:a 128k"
         }
     }
 
@@ -336,7 +317,7 @@ class FastRenderEngine(private val context: Context) {
                     }
                 }
             },
-            { /* log callback optional */ },
+            { },
             { stats ->
                 val timeMs = stats.time.toLong()
                 val pct = if (totalDurationMs > 0L) {
