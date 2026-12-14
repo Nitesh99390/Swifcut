@@ -1,35 +1,46 @@
 package com.swiftcut.editor
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.Bundle
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
-import androidx.activity.enableEdgeToEdge
-import androidx.compose.ui.graphics.Brush
-import androidx.media3.common.Player
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.*
+import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import com.swiftcut.editor.ui.components.ExportStatusDialogs
-import com.swiftcut.editor.ui.components.MediaSourcePickerDialog
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Redo
+import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.AspectRatio
+import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.ContentCut
+import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.MusicNote
+import androidx.compose.material.icons.outlined.PhotoCamera
+import androidx.compose.material.icons.outlined.Title
+import androidx.compose.material.icons.outlined.WaterDrop
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -40,34 +51,34 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import com.swiftcut.editor.model.*
-import androidx.compose.animation.*
-import androidx.compose.animation.core.*
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import com.swiftcut.editor.ui.components.MultiTrackTimeline
-import com.swiftcut.editor.ui.components.bounceClick
+import com.swiftcut.editor.ui.components.*
 import com.swiftcut.editor.ui.screens.AnimatedSplashOverlay
 import com.swiftcut.editor.ui.screens.HomeScreen
-import com.swiftcut.editor.ui.components.PreviewCanvas
-import com.swiftcut.editor.ui.components.formatTimecode
+import com.swiftcut.editor.ui.screens.templateSummary
 import com.swiftcut.editor.ui.theme.*
 import com.swiftcut.editor.viewmodel.EditorViewModel
 import kotlinx.coroutines.delay
-import java.util.Locale
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val night = AndroidColor.parseColor("#141833")
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(AndroidColor.parseColor("#0A0A0D")),
-            navigationBarStyle = SystemBarStyle.dark(AndroidColor.parseColor("#0A0A0D"))
+            statusBarStyle = SystemBarStyle.dark(night),
+            navigationBarStyle = SystemBarStyle.dark(night)
         )
         setContent {
             SwiftCutTheme {
@@ -77,14 +88,16 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private enum class EditorEntry { NONE, BATCH, CHAPTERS }
+
 @Composable
 fun SwiftCutAppRoot(vm: EditorViewModel = viewModel()) {
     val state by vm.uiState.collectAsState()
     var showSplash by remember { mutableStateOf(true) }
     var inEditor by remember { mutableStateOf(false) }
-    var openBatchOnEnter by remember { mutableStateOf(false) }
+    var entry by remember { mutableStateOf(EditorEntry.NONE) }
 
-    Box(modifier = Modifier.fillMaxSize().background(AmoledBlack)) {
+    Box(modifier = Modifier.fillMaxSize().background(Night)) {
         AnimatedContent(
             targetState = inEditor,
             transitionSpec = {
@@ -103,20 +116,24 @@ fun SwiftCutAppRoot(vm: EditorViewModel = viewModel()) {
                     state = state,
                     onNewProject = {
                         vm.resetProject()
-                        openBatchOnEnter = false
+                        entry = EditorEntry.NONE
                         inEditor = true
                     },
                     onResumeProject = {
-                        openBatchOnEnter = false
+                        entry = EditorEntry.NONE
                         inEditor = true
                     },
                     onOpenBatchMode = {
-                        openBatchOnEnter = true
+                        entry = EditorEntry.BATCH
+                        inEditor = true
+                    },
+                    onOpenChapterJoiner = {
+                        entry = EditorEntry.CHAPTERS
                         inEditor = true
                     },
                     onLoadTemplate = { tpl ->
                         vm.applyTemplate(tpl)
-                        openBatchOnEnter = false
+                        entry = EditorEntry.NONE
                         inEditor = true
                     },
                     onDeleteTemplate = { vm.deleteTemplate(it) },
@@ -127,10 +144,22 @@ fun SwiftCutAppRoot(vm: EditorViewModel = viewModel()) {
             } else {
                 SwiftCutEditorScreen(
                     vm = vm,
-                    initialOpenBatch = openBatchOnEnter,
+                    initialOpenBatch = entry == EditorEntry.BATCH,
+                    initialOpenChapters = entry == EditorEntry.CHAPTERS,
                     onBackHome = { inEditor = false }
                 )
             }
+        }
+
+        // Shown at the root, not only in the editor: an export keeps running after the app is closed,
+        // and reopening SwiftCut lands on Home, where its progress or result should still appear.
+        if (!showSplash) {
+            ExportStatusDialogs(
+                exportState = state.exportState,
+                context = LocalContext.current,
+                onCancel = { vm.cancelExport() },
+                onDismiss = { vm.dismissExportResult() }
+            )
         }
 
         AnimatedVisibility(
@@ -140,29 +169,23 @@ fun SwiftCutAppRoot(vm: EditorViewModel = viewModel()) {
             AnimatedSplashOverlay(onFinished = { showSplash = false })
         }
     }
-
-    // Shown at the root, not only in the editor: an export keeps running after the app is closed,
-    // and reopening SwiftCut lands on Home, where its progress or result should still appear.
-    if (!showSplash) {
-        ExportStatusDialogs(
-            exportState = state.exportState,
-            context = LocalContext.current,
-            onCancel = { vm.cancelExport() },
-            onDismiss = { vm.dismissExportResult() }
-        )
-    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Boolean = false, onBackHome: () -> Unit = {}) {
+fun SwiftCutEditorScreen(
+    vm: EditorViewModel = viewModel(),
+    initialOpenBatch: Boolean = false,
+    initialOpenChapters: Boolean = false,
+    onBackHome: () -> Unit = {}
+) {
     BackHandler(onBack = onBackHome)
     val state by vm.uiState.collectAsState()
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
 
     var showBatchSheet by remember { mutableStateOf(initialOpenBatch) }
-    var showChaptersSheet by remember { mutableStateOf(false) }
+    var showChaptersSheet by remember { mutableStateOf(initialOpenChapters) }
     var isFullscreen by remember { mutableStateOf(false) }
     var showTemplatesSheet by remember { mutableStateOf(false) }
     var showAudioStudioSheet by remember { mutableStateOf(false) }
@@ -277,52 +300,37 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
         }
     }
 
+    val projectName = remember(state.audioClip?.displayName, state.visualClip?.displayName) {
+        val raw = state.audioClip?.displayName ?: state.visualClip?.displayName
+        raw?.let { if (it.contains('.')) it.substringBeforeLast('.') else it } ?: "New project"
+    }
+    val projectKind = run {
+        val visual = when (state.visualClip?.type) {
+            VisualType.STATIC_IMAGE -> "Image"
+            VisualType.LOOP_VIDEO -> "Loop video"
+            VisualType.STANDARD_VIDEO -> "Video"
+            null -> null
+        }
+        val parts = listOfNotNull(visual, if (state.audioClip != null) "audio" else null)
+        val what = if (parts.isEmpty()) "Nothing added yet" else parts.joinToString(" + ")
+        "$what, ${state.exportSettings.aspectRatio.label}"
+    }
+
     Scaffold(
-        containerColor = AmoledBlack,
+        containerColor = Night,
         topBar = {
-            TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = AmoledBlack),
-                navigationIcon = {
-                    IconButton(onClick = onBackHome) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Home", tint = TextPrimary, modifier = Modifier.size(24.dp))
-                    }
-                },
-                title = {},
-                actions = {
-                    IconButton(onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); vm.undo() }, enabled = state.canUndo) {
-                        Icon(Icons.Default.Undo, contentDescription = "Undo", tint = if (state.canUndo) TextPrimary else TextSecondary.copy(alpha = 0.35f), modifier = Modifier.size(22.dp))
-                    }
-                    IconButton(onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); vm.redo() }, enabled = state.canRedo) {
-                        Icon(Icons.Default.Redo, contentDescription = "Redo", tint = if (state.canRedo) TextPrimary else TextSecondary.copy(alpha = 0.35f), modifier = Modifier.size(22.dp))
-                    }
-                    Spacer(Modifier.width(4.dp))
-                    val canExportNow = state.visualClip != null
-                    Row(
-                        modifier = Modifier
-                            .padding(end = 12.dp)
-                            .clip(RoundedCornerShape(22.dp))
-                            .background(if (canExportNow) AccentCyan else AccentPinkMuted)
-                            .bounceClick(0.93f) {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                showExportSheet = true
-                            }
-                            .padding(horizontal = 18.dp, vertical = 9.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            "Export",
-                            color = if (canExportNow) Color.White else Color.White.copy(alpha = 0.55f),
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 14.sp
-                        )
-                        Icon(
-                            Icons.Default.KeyboardArrowDown,
-                            contentDescription = null,
-                            tint = if (canExportNow) Color.White else Color.White.copy(alpha = 0.55f),
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
+            EditorTopBar(
+                title = projectName,
+                subtitle = projectKind,
+                canUndo = state.canUndo,
+                canRedo = state.canRedo,
+                canExport = state.visualClip != null,
+                onBack = onBackHome,
+                onUndo = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); vm.undo() },
+                onRedo = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); vm.redo() },
+                onExport = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    showExportSheet = true
                 }
             )
         }
@@ -354,57 +362,55 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
                 modifier = Modifier.weight(1f)
             )
 
-            // LibreCuts-Style Clean Transport Control Strip
+            // Transport: start, back 10 s, play, still frame, audio.
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(EditorSurface)
-                    .padding(horizontal = 18.dp, vertical = 10.dp),
+                    .height(76.dp)
+                    .padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                // Left: Jump to start + -10s
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    IconButton(onClick = { vm.updatePlayhead(0L); exoPlayer.seekTo(0L) }, modifier = Modifier.size(36.dp)) {
-                        Icon(Icons.Default.SkipPrevious, contentDescription = "Start", tint = TextPrimary, modifier = Modifier.size(22.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    IconButton(onClick = { vm.updatePlayhead(0L); exoPlayer.seekTo(0L) }, modifier = Modifier.size(44.dp)) {
+                        Icon(Icons.Default.SkipPrevious, contentDescription = "Go to start", tint = Paper, modifier = Modifier.size(24.dp))
                     }
                     IconButton(onClick = {
                         val t = (state.playheadMs - 10_000L).coerceAtLeast(0L)
                         vm.updatePlayhead(t); exoPlayer.seekTo(t)
-                    }, modifier = Modifier.size(36.dp)) {
-                        Icon(Icons.Default.Replay10, contentDescription = "-10s", tint = TextSecondary, modifier = Modifier.size(20.dp))
+                    }, modifier = Modifier.size(44.dp)) {
+                        Icon(Icons.Default.Replay10, contentDescription = "Back 10 seconds", tint = Mist, modifier = Modifier.size(24.dp))
                     }
                 }
 
-                // Center: Big Vibrant Circular Rose-Pink Play/Pause Button!
                 Box(
                     modifier = Modifier
-                        .size(50.dp)
+                        .size(60.dp)
                         .clip(CircleShape)
-                        .background(AccentCyan)
-                        .bounceClick(0.90f) {
+                        .background(Marigold)
+                        .bounceClick(0.92f) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             val nextPlay = !state.isPlaying
                             vm.setPlaying(nextPlay)
                             if (nextPlay) exoPlayer.play() else exoPlayer.pause()
-                        },
+                        }
+                        .semantics { contentDescription = if (state.isPlaying) "Pause" else "Play" },
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = if (state.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = "Play/Pause",
-                        tint = Color.White,
-                        modifier = Modifier.size(28.dp)
+                        contentDescription = null,
+                        tint = Ink,
+                        modifier = Modifier.size(30.dp)
                     )
                 }
 
-                // Right: Snapshot Camera + Audio Studio + Aspect Ratio quick icons
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    IconButton(onClick = { vm.exportThumbnailSnapshot() }, modifier = Modifier.size(36.dp)) {
-                        Icon(Icons.Default.PhotoCamera, contentDescription = "Snapshot", tint = TextPrimary, modifier = Modifier.size(21.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    IconButton(onClick = { vm.exportThumbnailSnapshot() }, modifier = Modifier.size(44.dp)) {
+                        Icon(Icons.Outlined.PhotoCamera, contentDescription = "Save a still frame", tint = Paper, modifier = Modifier.size(22.dp))
                     }
-                    IconButton(onClick = { showAudioStudioSheet = true }, modifier = Modifier.size(36.dp)) {
-                        Icon(Icons.Default.VolumeUp, contentDescription = "Audio Studio", tint = TextPrimary, modifier = Modifier.size(21.dp))
+                    IconButton(onClick = { showAudioStudioSheet = true }, modifier = Modifier.size(44.dp)) {
+                        Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = "Audio", tint = Paper, modifier = Modifier.size(22.dp))
                     }
                 }
             }
@@ -416,156 +422,150 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
                     onQuickAddClick = { showMediaChoiceDialog = true }
                 )
 
-                // LibreCuts-Style Rounded Bottom Tool Dock Container
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp))
-                        .background(Color(0xFF0E0E14))
-                        .border(1.dp, Color.White.copy(alpha = 0.06f), RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp))
-                        .padding(vertical = 12.dp)
-                ) {
+                // Tool dock. Items are 60 dp wide so the last one is cut off, which shows the row scrolls.
+                Column(Modifier.fillMaxWidth().background(Night)) {
+                    HorizontalDivider(color = Hairline, thickness = 1.dp)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .height(88.dp)
                             .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            .padding(horizontal = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        DockButton(Icons.Default.Title, if (state.textLayers.isNotEmpty()) "Text (${state.textLayers.size})" else "Text") { showTextSheet = true }
-                        DockButton(Icons.Default.Layers, if (state.stickers.isNotEmpty()) "Overlay (${state.stickers.size})" else "Overlay") { showStickerSheet = true }
-                        DockButton(Icons.Default.MusicNote, "Audio") { audioPicker.launch(arrayOf("audio/*")) }
-                        DockButton(Icons.Default.AspectRatio, "Canvas") { showCanvasSheet = true }
-                        DockButton(Icons.Default.ColorLens, "Filter") { showFilterSheet = true }
-                        DockButton(Icons.Default.ContentCut, "Trim") { showTrimSheet = true }
-                        DockButton(Icons.Default.PlaylistAdd, if (state.chapterQueue.isNotEmpty()) "Join (${state.chapterQueue.size})" else "Join") { showChaptersSheet = true }
-                        DockButton(Icons.Default.QueueMusic, if (state.batchQueue.isNotEmpty()) "Batch (${state.batchQueue.size})" else "Batch") { showBatchSheet = true }
-                        DockButton(Icons.Default.Bookmarks, "Templates") { showTemplatesSheet = true }
+                        DockButton(Icons.Outlined.Title, "Text", state.textLayers.size) { showTextSheet = true }
+                        DockButton(Icons.Outlined.Layers, "Overlay", state.stickers.size) { showStickerSheet = true }
+                        DockButton(Icons.Outlined.MusicNote, "Audio") { audioPicker.launch(arrayOf("audio/*")) }
+                        DockButton(Icons.Outlined.AspectRatio, "Canvas") { showCanvasSheet = true }
+                        DockButton(Icons.Outlined.WaterDrop, "Filter") { showFilterSheet = true }
+                        DockButton(Icons.Outlined.ContentCut, "Trim") { showTrimSheet = true }
+                        DockButton(Icons.Default.MergeType, "Join", state.chapterQueue.size) { showChaptersSheet = true }
+                        DockButton(Icons.Default.QueueMusic, "Batch", state.batchQueue.size) { showBatchSheet = true }
+                        DockButton(Icons.Outlined.BookmarkBorder, "Templates") { showTemplatesSheet = true }
                     }
                 }
             }
         }
     }
 
-
-    // Multi-Chapter Audio Joiner + Auto YouTube Timestamps Sheet
+    // Chapter joiner: many audio files into one video, with YouTube chapter times.
     if (showChaptersSheet) {
-        ModalBottomSheet(onDismissRequest = { showChaptersSheet = false }, containerColor = EditorSurface) {
-            Column(modifier = Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("Chapter Joiner (${state.chapterQueue.size})", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                    Button(
-                        onClick = { chapterAudioPicker.launch(arrayOf("audio/*")) },
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.White)
-                    ) {
-                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Pick Chapters", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                    }
-                }
-                Text("Join 10-20 audio chapters into ONE 10-hour video + auto-generate YouTube timestamps!", color = TextSecondary, fontSize = 11.sp)
+        LongPlaySheet(onDismissRequest = { showChaptersSheet = false }) {
+            SheetTitle("Chapter joiner") {
+                PillButton(text = "Add chapters", icon = Icons.Default.Add, onClick = { chapterAudioPicker.launch(arrayOf("audio/*")) })
+            }
+            Text(
+                "Chapters play in this order as one long video. Each start time is ready to paste into your YouTube description.",
+                style = SwiftType.BodySmall,
+                color = Mist
+            )
 
-                if (state.chapterQueue.isNotEmpty()) {
-                    val totalMs = state.chapterQueue.sumOf { it.durationMs }
-                    Text("Total Combined Length: ${formatTimecode(totalMs)}", color = AccentCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 220.dp)
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        state.chapterQueue.forEachIndexed { idx, ch ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(EditorCard).padding(horizontal = 10.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(2.dp)
-                            ) {
-                                Text("${idx + 1}. ${ch.displayName} (${formatTimecode(ch.durationMs)})", color = TextPrimary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                IconButton(onClick = { vm.moveChapter(idx, idx - 1) }, enabled = idx > 0, modifier = Modifier.size(24.dp)) {
-                                    Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Move Up", tint = if (idx > 0) AccentCyan else TextSecondary.copy(alpha = 0.3f), modifier = Modifier.size(18.dp))
+            if (state.chapterQueue.isEmpty()) {
+                EmptyListNote("No chapters yet. Tap Add chapters and pick all of them at once.")
+            } else {
+                val starts = remember(state.chapterQueue) {
+                    state.chapterQueue.runningFold(0L) { acc, ch -> acc + ch.durationMs }
+                }
+                ListCard {
+                    state.chapterQueue.forEachIndexed { idx, ch ->
+                        if (idx > 0) HorizontalDivider(color = Hairline, thickness = 1.dp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            NumberBadge(idx + 1)
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                Text(ch.displayName, style = SwiftType.BodySmall.copy(fontWeight = FontWeight.SemiBold), color = Paper, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(formatClock(starts[idx]), style = SwiftType.Label.copy(fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum"), color = Marigold)
+                                    Text("${formatClock(ch.durationMs)} long", style = SwiftType.Label.copy(fontWeight = FontWeight.Normal, fontFeatureSettings = "tnum"), color = Dim)
                                 }
-                                IconButton(onClick = { vm.moveChapter(idx, idx + 1) }, enabled = idx < state.chapterQueue.lastIndex, modifier = Modifier.size(24.dp)) {
-                                    Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Move Down", tint = if (idx < state.chapterQueue.lastIndex) AccentCyan else TextSecondary.copy(alpha = 0.3f), modifier = Modifier.size(18.dp))
-                                }
-                                IconButton(onClick = { vm.removeChapterItem(ch.id) }, modifier = Modifier.size(24.dp)) {
-                                    Icon(Icons.Default.Close, contentDescription = "Remove", tint = Color(0xFFFB7185), modifier = Modifier.size(15.dp))
-                                }
+                            }
+                            IconButton(onClick = { vm.moveChapter(idx, idx - 1) }, enabled = idx > 0, modifier = Modifier.size(40.dp)) {
+                                Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Move up", tint = if (idx > 0) Paper else Groove)
+                            }
+                            IconButton(onClick = { vm.moveChapter(idx, idx + 1) }, enabled = idx < state.chapterQueue.lastIndex, modifier = Modifier.size(40.dp)) {
+                                Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Move down", tint = if (idx < state.chapterQueue.lastIndex) Paper else Groove)
+                            }
+                            IconButton(onClick = { vm.removeChapterItem(ch.id) }, modifier = Modifier.size(40.dp)) {
+                                Icon(Icons.Default.Close, contentDescription = "Remove ${ch.displayName}", tint = Dim, modifier = Modifier.size(20.dp))
                             }
                         }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        OutlinedButton(
-                            onClick = {
-                                val ts = vm.buildYouTubeTimestamps()
-                                val cm = context.getSystemService(ClipboardManager::class.java)
-                                cm?.setPrimaryClip(ClipData.newPlainText("YouTube Chapters", ts))
-                                Toast.makeText(context, "YouTube timestamps copied!", Toast.LENGTH_SHORT).show()
-                            },
-                            modifier = Modifier.weight(1f)
-                        ) { Text("Copy Timestamps", fontSize = 11.sp) }
-                        Button(
-                            onClick = { showChaptersSheet = false; vm.startMergedChaptersExport() },
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.White),
-                            modifier = Modifier.weight(1.2f)
-                        ) { Text("Merge & Export", fontWeight = FontWeight.Bold, fontSize = 12.sp) }
-                    }
                 }
-                Spacer(Modifier.height(12.dp))
+                TotalsRow(
+                    left = "${state.chapterQueue.size} ${if (state.chapterQueue.size == 1) "chapter" else "chapters"}",
+                    right = "${formatClock(starts.last())} in total"
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    SecondaryButton(
+                        text = "Copy timestamps",
+                        onClick = {
+                            val ts = vm.buildYouTubeTimestamps()
+                            val cm = context.getSystemService(ClipboardManager::class.java)
+                            cm?.setPrimaryClip(ClipData.newPlainText("YouTube chapters", ts))
+                            Toast.makeText(context, "Timestamps copied", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    PrimaryButton(
+                        text = "Join and export",
+                        onClick = { showChaptersSheet = false; vm.startMergedChaptersExport() },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
             }
         }
     }
 
-    // Batch Queue Sheet (Multi-Episode Auto Factory!)
+    // Batch queue: one video per audio file, made one after another.
     if (showBatchSheet) {
-        ModalBottomSheet(onDismissRequest = { showBatchSheet = false }, containerColor = EditorSurface) {
-            Column(modifier = Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("Batch Queue (${state.batchQueue.size})", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                    Button(
-                        onClick = { batchAudioPicker.launch(arrayOf("audio/*")) },
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.White)
-                    ) {
-                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Pick Audios", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                    }
-                }
-                Text("Select 5–20 audiobook episodes at once. SwiftCut renders all of them back-to-back using your current Cover, GIFs, Text & Blur BG!", color = TextSecondary, fontSize = 11.sp)
+        LongPlaySheet(onDismissRequest = { showBatchSheet = false }) {
+            SheetTitle("Batch queue") {
+                PillButton(text = "Add audio", icon = Icons.Default.Add, onClick = { batchAudioPicker.launch(arrayOf("audio/*")) })
+            }
+            Text(
+                "Each audio file becomes its own video, with the cover, overlays and text you set up here. They export one after another.",
+                style = SwiftType.BodySmall,
+                color = Mist
+            )
 
-                if (state.batchQueue.isEmpty()) {
-                    Text("Queue is empty. Tap 'Pick Audios' to add multiple files.", color = TextSecondary, fontSize = 12.sp)
-                } else {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 220.dp)
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        state.batchQueue.forEachIndexed { idx, item ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(EditorCard).padding(horizontal = 10.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text("${idx + 1}. ${item.displayName} (${formatTimecode(item.durationMs)})", color = TextPrimary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                IconButton(onClick = { vm.removeBatchItem(item.id) }, modifier = Modifier.size(24.dp)) {
-                                    Icon(Icons.Default.Close, contentDescription = "Remove", tint = Color(0xFFFB7185), modifier = Modifier.size(16.dp))
-                                }
+            if (state.batchQueue.isEmpty()) {
+                EmptyListNote("No audio files yet. Tap Add audio and pick several at once.")
+            } else {
+                ListCard {
+                    state.batchQueue.forEachIndexed { idx, item ->
+                        if (idx > 0) HorizontalDivider(color = Hairline, thickness = 1.dp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            NumberBadge(idx + 1)
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                Text(item.displayName, style = SwiftType.BodySmall.copy(fontWeight = FontWeight.SemiBold), color = Paper, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(formatClock(item.durationMs), style = SwiftType.Label.copy(fontWeight = FontWeight.Normal, fontFeatureSettings = "tnum"), color = Dim)
+                            }
+                            IconButton(onClick = { vm.removeBatchItem(item.id) }, modifier = Modifier.size(40.dp)) {
+                                Icon(Icons.Default.Close, contentDescription = "Remove ${item.displayName}", tint = Dim, modifier = Modifier.size(20.dp))
                             }
                         }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                        OutlinedButton(onClick = { vm.clearBatchQueue() }, modifier = Modifier.weight(1f)) { Text("Clear All") }
-                        Button(
-                            onClick = { showBatchSheet = false; vm.startBatchExport() },
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.White),
-                            modifier = Modifier.weight(1.4f)
-                        ) { Text("Export All (${state.batchQueue.size})", fontWeight = FontWeight.Bold) }
-                    }
                 }
-                Spacer(Modifier.height(12.dp))
+                TotalsRow(
+                    left = "${state.batchQueue.size} audio ${if (state.batchQueue.size == 1) "file" else "files"}",
+                    right = "${formatClock(state.batchQueue.sumOf { it.durationMs })} in total"
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    SecondaryButton(text = "Clear all", onClick = { vm.clearBatchQueue() }, modifier = Modifier.weight(1f))
+                    PrimaryButton(
+                        text = "Export all ${state.batchQueue.size}",
+                        onClick = { showBatchSheet = false; vm.startBatchExport() },
+                        modifier = Modifier.weight(1.3f)
+                    )
+                }
             }
         }
     }
@@ -581,165 +581,198 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
         )
     }
 
-    // Templates & Saved Drafts Sheet
+    // Templates: save this setup, or load a saved one.
     if (showTemplatesSheet) {
         var templateName by remember { mutableStateOf("") }
-        ModalBottomSheet(onDismissRequest = { showTemplatesSheet = false }, containerColor = EditorSurface) {
-            Column(modifier = Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("Templates & Saved Setups", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                    TextButton(onClick = { vm.resetProject(); showTemplatesSheet = false }) { Text("Reset All", color = Color(0xFFFB7185)) }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(value = templateName, onValueChange = { templateName = it }, placeholder = { Text("Template name (e.g. Audiobook 16:9)") }, singleLine = true, modifier = Modifier.weight(1f))
-                    Button(onClick = { vm.saveCurrentAsTemplate(templateName); templateName = "" }, colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.White)) {
-                        Text("Save", fontWeight = FontWeight.Bold)
-                    }
-                }
-                if (state.savedTemplates.isEmpty()) {
-                    Text("No saved templates yet.", color = TextSecondary, fontSize = 12.sp)
-                } else {
-                    state.savedTemplates.forEach { tpl ->
+        LongPlaySheet(onDismissRequest = { showTemplatesSheet = false }) {
+            SheetTitle("Templates") {
+                QuietButton(text = "Start over", onClick = { vm.resetProject(); showTemplatesSheet = false }, color = Ember)
+            }
+            Text(
+                "A template keeps your cover, music, overlays, text, canvas and filter, so the next episode takes one tap.",
+                style = SwiftType.BodySmall,
+                color = Mist
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = templateName,
+                    onValueChange = { templateName = it },
+                    placeholder = { Text("Name, like Audiobook 16:9") },
+                    singleLine = true,
+                    textStyle = SwiftType.Body,
+                    shape = FieldShape,
+                    colors = longPlayFieldColors(),
+                    modifier = Modifier.weight(1f)
+                )
+                PrimaryButton(text = "Save", onClick = { vm.saveCurrentAsTemplate(templateName); templateName = "" })
+            }
+            if (state.savedTemplates.isEmpty()) {
+                EmptyListNote("No saved templates yet.")
+            } else {
+                ListCard {
+                    state.savedTemplates.forEachIndexed { idx, tpl ->
+                        if (idx > 0) HorizontalDivider(color = Hairline, thickness = 1.dp)
                         Row(
-                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(EditorCard).padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { vm.applyTemplate(tpl); showTemplatesSheet = false }
+                                .padding(start = 14.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(modifier = Modifier.weight(1f).clickable { vm.applyTemplate(tpl); showTemplatesSheet = false }) {
-                                Text(tpl.name, color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                                Text("${tpl.stickers.size} stickers • ${tpl.textLayers.size} texts • ${tpl.aspectRatioName}", color = TextSecondary, fontSize = 11.sp)
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                Text(tpl.name, style = SwiftType.BodySmall.copy(fontWeight = FontWeight.SemiBold), color = Paper, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(templateSummary(tpl), style = SwiftType.Label.copy(fontWeight = FontWeight.Normal), color = Dim)
                             }
-                            TextButton(onClick = { vm.applyTemplate(tpl); showTemplatesSheet = false }) { Text("Load", color = AccentCyan) }
-                            IconButton(onClick = { vm.deleteTemplate(tpl.id) }) { Icon(Icons.Default.Delete, contentDescription = "Delete", tint = Color(0xFFFB7185), modifier = Modifier.size(18.dp)) }
+                            Text("Load", style = SwiftType.Label.copy(fontWeight = FontWeight.SemiBold), color = Marigold, modifier = Modifier.padding(horizontal = 8.dp))
+                            IconButton(onClick = { vm.deleteTemplate(tpl.id) }, modifier = Modifier.size(40.dp)) {
+                                Icon(Icons.Default.DeleteOutline, contentDescription = "Delete ${tpl.name}", tint = Mist, modifier = Modifier.size(20.dp))
+                            }
                         }
                     }
                 }
-                Spacer(Modifier.height(12.dp))
             }
         }
     }
 
-    // Audio Studio Sheet
+    // Audio: voice volume, fades and background music.
     if (showAudioStudioSheet) {
         var mainVol by remember(state.audioClip?.volume) { mutableFloatStateOf(state.audioClip?.volume ?: 1.0f) }
         var fadeIn by remember(state.audioClip?.fadeInSec) { mutableFloatStateOf((state.audioClip?.fadeInSec ?: 0).toFloat()) }
         var fadeOut by remember(state.audioClip?.fadeOutSec) { mutableFloatStateOf((state.audioClip?.fadeOutSec ?: 0).toFloat()) }
         var bgmVol by remember(state.bgmClip?.volume) { mutableFloatStateOf(state.bgmClip?.volume ?: 0.15f) }
 
-        ModalBottomSheet(onDismissRequest = { showAudioStudioSheet = false }, containerColor = EditorSurface) {
-            Column(modifier = Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Audio Studio (BGM, Boost & Fades)", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                Text("Main Voice Volume: ${(mainVol * 100).toInt()}%", color = TextSecondary, fontSize = 12.sp)
-                Slider(value = mainVol, onValueChange = { mainVol = it }, valueRange = 0.5f..2.0f)
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Fade In: ${fadeIn.toInt()}s", color = TextSecondary, fontSize = 12.sp)
-                        Slider(value = fadeIn, onValueChange = { fadeIn = it }, valueRange = 0f..10f)
-                    }
-                    Column(Modifier.weight(1f)) {
-                        Text("Fade Out: ${fadeOut.toInt()}s", color = TextSecondary, fontSize = 12.sp)
-                        Slider(value = fadeOut, onValueChange = { fadeOut = it }, valueRange = 0f..10f)
-                    }
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text(state.bgmClip?.let { "BGM: ${it.displayName}" } ?: "Background Music: None", color = TrackAudioAmber, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                    if (state.bgmClip != null) TextButton(onClick = { vm.removeBgm() }) { Text("Remove", color = Color(0xFFFB7185)) }
-                    Button(onClick = { bgmPicker.launch(arrayOf("audio/*")) }, colors = ButtonDefaults.buttonColors(containerColor = EditorCard, contentColor = AccentCyan)) { Text("Pick BGM", fontSize = 12.sp) }
-                }
-                if (state.bgmClip != null) {
-                    Text("BGM Loop Volume: ${(bgmVol * 100).toInt()}%", color = TextSecondary, fontSize = 12.sp)
-                    Slider(value = bgmVol, onValueChange = { bgmVol = it }, valueRange = 0.05f..0.50f)
-                }
-                Button(onClick = { vm.updateAudioStudio(mainVol, fadeIn.toInt(), fadeOut.toInt(), bgmVol); showAudioStudioSheet = false }, colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.White), modifier = Modifier.fillMaxWidth()) {
-                    Text("Apply Audio Studio", fontWeight = FontWeight.Bold)
-                }
-                Spacer(Modifier.height(12.dp))
+        LongPlaySheet(onDismissRequest = { showAudioStudioSheet = false }) {
+            SheetTitle("Audio")
+            Column {
+                ValueLabel("Voice volume", "${(mainVol * 100).toInt()}%")
+                Slider(value = mainVol, onValueChange = { mainVol = it }, valueRange = 0.5f..2.0f, colors = longPlaySliderColors())
             }
+            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                Column(Modifier.weight(1f)) {
+                    ValueLabel("Fade in", "${fadeIn.toInt()} s")
+                    Slider(value = fadeIn, onValueChange = { fadeIn = it }, valueRange = 0f..10f, colors = longPlaySliderColors())
+                }
+                Column(Modifier.weight(1f)) {
+                    ValueLabel("Fade out", "${fadeOut.toInt()} s")
+                    Slider(value = fadeOut, onValueChange = { fadeOut = it }, valueRange = 0f..10f, colors = longPlaySliderColors())
+                }
+            }
+            CardSurface(color = Night, modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    IconTile(Icons.Outlined.MusicNote)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text("Background music", style = SwiftType.BodySmall.copy(fontWeight = FontWeight.SemiBold), color = Paper)
+                        Text(state.bgmClip?.displayName ?: "None. It loops quietly under the voice.", style = SwiftType.Label.copy(fontWeight = FontWeight.Normal), color = Mist, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (state.bgmClip != null) {
+                        QuietButton(text = "Remove", onClick = { vm.removeBgm() }, color = Ember)
+                    } else {
+                        PillButton(text = "Add", icon = Icons.Default.Add, onClick = { bgmPicker.launch(arrayOf("audio/*")) })
+                    }
+                }
+            }
+            if (state.bgmClip != null) {
+                Column {
+                    ValueLabel("Music volume", "${(bgmVol * 100).toInt()}%")
+                    Slider(value = bgmVol, onValueChange = { bgmVol = it }, valueRange = 0.05f..0.50f, colors = longPlaySliderColors())
+                }
+            }
+            PrimaryButton(
+                text = "Apply audio changes",
+                onClick = { vm.updateAudioStudio(mainVol, fadeIn.toInt(), fadeOut.toInt(), bgmVol); showAudioStudioSheet = false },
+                modifier = Modifier.fillMaxWidth()
+            )
         }
     }
 
-    // GIF & PNG Sticker Sheet
+    // Overlays: GIF and PNG layers on top of the video.
     if (showStickerSheet) {
         val selected = state.stickers.find { it.id == state.selectedStickerId } ?: state.stickers.lastOrNull()
-        ModalBottomSheet(onDismissRequest = { showStickerSheet = false }, containerColor = EditorSurface) {
-            Column(modifier = Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("GIF & PNG Stickers", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                    Button(onClick = { stickerPicker.launch(arrayOf("image/gif", "image/png", "image/webp", "image/*")) }, colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.White)) {
-                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Add GIF/PNG", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                    }
-                }
-                if (state.stickers.isNotEmpty()) {
-                    Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        state.stickers.forEach { st ->
-                            FilterChip(selected = st.id == selected?.id, onClick = { vm.selectSticker(st.id) }, label = { Text((if (st.isAnimatedGif) "GIF: " else "IMG: ") + st.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis) })
-                        }
-                    }
-                    if (selected != null) {
-                        Text("Size: ${(selected.widthFraction * 100).toInt()}%", color = TextSecondary, fontSize = 12.sp)
-                        Slider(value = selected.widthFraction, onValueChange = { vm.updateStickerStyle(selected.id, it, selected.opacity) }, valueRange = 0.10f..0.75f)
-                        Text("Opacity: ${(selected.opacity * 100).toInt()}%", color = TextSecondary, fontSize = 12.sp)
-                        Slider(value = selected.opacity, onValueChange = { vm.updateStickerStyle(selected.id, selected.widthFraction, it) }, valueRange = 0.15f..1.0f)
-                        OutlinedButton(onClick = { vm.removeSticker(selected.id) }, modifier = Modifier.fillMaxWidth()) { Text("Remove Selected Sticker", color = Color(0xFFFB7185)) }
-                    }
-                }
-                Spacer(Modifier.height(12.dp))
+        LongPlaySheet(onDismissRequest = { showStickerSheet = false }) {
+            SheetTitle("Overlays") {
+                PillButton(text = "Add GIF or PNG", icon = Icons.Default.Add, onClick = { stickerPicker.launch(arrayOf("image/gif", "image/png", "image/webp", "image/*")) })
             }
-        }
-    }
-
-    // Filter + Neon Bar Sheet
-    if (showFilterSheet) {
-        ModalBottomSheet(onDismissRequest = { showFilterSheet = false }, containerColor = EditorSurface) {
-            Column(modifier = Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Filters & Motion FX", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            if (state.stickers.isEmpty()) {
+                EmptyListNote("Add a GIF, logo or PNG to place it over your video. Drag it on the preview to move it, pinch to resize.")
+            } else {
                 Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ColorFilterPreset.entries.forEach { preset ->
-                        FilterChip(selected = state.exportSettings.colorFilter == preset, onClick = { vm.updateExportSettings { it.copy(colorFilter = preset) } }, label = { Text(preset.label) })
+                    state.stickers.forEach { st ->
+                        ChoiceChip(label = st.displayName, selected = st.id == selected?.id, onClick = { vm.selectSticker(st.id) })
                     }
                 }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                if (selected != null) {
                     Column {
-                        Text("Animated Neon Pulse Bar", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                        Text("Built-in smooth looping motion bar (10-hr fast!)", color = TextSecondary, fontSize = 11.sp)
+                        ValueLabel("Size", "${(selected.widthFraction * 100).toInt()}%")
+                        Slider(value = selected.widthFraction, onValueChange = { vm.updateStickerStyle(selected.id, it, selected.opacity) }, valueRange = 0.10f..0.75f, colors = longPlaySliderColors())
                     }
-                    Switch(checked = state.exportSettings.animatedNeonBar, onCheckedChange = { checked -> vm.updateExportSettings { it.copy(animatedNeonBar = checked) } })
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Column {
-                        Text("Glowing Neon Frame Border", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                        Text("Crisp cyan studio border on video & thumbnail", color = TextSecondary, fontSize = 11.sp)
+                        ValueLabel("Opacity", "${(selected.opacity * 100).toInt()}%")
+                        Slider(value = selected.opacity, onValueChange = { vm.updateStickerStyle(selected.id, selected.widthFraction, it) }, valueRange = 0.15f..1.0f, colors = longPlaySliderColors())
                     }
-                    Switch(checked = state.exportSettings.neonFrameBorder, onCheckedChange = { checked -> vm.updateExportSettings { it.copy(neonFrameBorder = checked) } })
+                    DangerOutlineButton(text = "Remove this overlay", onClick = { vm.removeSticker(selected.id) }, modifier = Modifier.fillMaxWidth())
                 }
-                Spacer(Modifier.height(12.dp))
             }
         }
     }
 
-    // Canvas Sheet
+    // Filter and moving neon effects.
+    if (showFilterSheet) {
+        LongPlaySheet(onDismissRequest = { showFilterSheet = false }) {
+            SheetTitle("Filter")
+            Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ColorFilterPreset.entries.forEach { preset ->
+                    ChoiceChip(
+                        label = filterLabel(preset),
+                        selected = state.exportSettings.colorFilter == preset,
+                        onClick = { vm.updateExportSettings { it.copy(colorFilter = preset) } }
+                    )
+                }
+            }
+            ToggleRow(
+                title = "Neon bar",
+                description = "A light bar that glides along the bottom. Still fast for 10-hour videos.",
+                checked = state.exportSettings.animatedNeonBar,
+                onCheckedChange = { checked -> vm.updateExportSettings { it.copy(animatedNeonBar = checked) } }
+            )
+            ToggleRow(
+                title = "Neon frame",
+                description = "A glowing cyan border around the video and the still frame.",
+                checked = state.exportSettings.neonFrameBorder,
+                onCheckedChange = { checked -> vm.updateExportSettings { it.copy(neonFrameBorder = checked) } }
+            )
+        }
+    }
+
+    // Canvas: shape of the video and what fills the space around the picture.
     if (showCanvasSheet) {
-        ModalBottomSheet(onDismissRequest = { showCanvasSheet = false }, containerColor = EditorSurface) {
-            Column(modifier = Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                Text("Canvas & Background", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    AspectRatioPreset.entries.forEach { preset ->
-                        FilterChip(selected = state.exportSettings.aspectRatio == preset, onClick = { vm.updateExportSettings { it.copy(aspectRatio = preset) } }, label = { Text(preset.label) })
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    CanvasBackgroundStyle.entries.forEach { style ->
-                        FilterChip(selected = state.exportSettings.backgroundStyle == style, onClick = { vm.updateExportSettings { it.copy(backgroundStyle = style) } }, label = { Text(style.label) })
-                    }
-                }
-                Spacer(Modifier.height(12.dp))
+        LongPlaySheet(onDismissRequest = { showCanvasSheet = false }) {
+            SheetTitle("Canvas")
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                FieldLabel("Shape")
+                val ratios = AspectRatioPreset.entries
+                SegmentedControl(
+                    options = ratios.map { it.label },
+                    selectedIndex = ratios.indexOf(state.exportSettings.aspectRatio),
+                    onSelect = { i -> vm.updateExportSettings { it.copy(aspectRatio = ratios[i]) } }
+                )
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                FieldLabel("Around the picture")
+                val styles = CanvasBackgroundStyle.entries
+                SegmentedControl(
+                    options = styles.map { backgroundLabel(it) },
+                    selectedIndex = styles.indexOf(state.exportSettings.backgroundStyle),
+                    onSelect = { i -> vm.updateExportSettings { it.copy(backgroundStyle = styles[i]) } }
+                )
             }
         }
     }
 
-    // Multi-Text + Custom Font Sheet
+    // Text layers, with colour, size and your own font.
     if (showTextSheet) {
         val activeLayer = state.textLayers.find { it.id == state.selectedTextId }
         var editingId by remember(activeLayer?.id) { mutableStateOf(activeLayer?.id) }
@@ -749,127 +782,313 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
         var showPill by remember(activeLayer?.id) { mutableStateOf(activeLayer?.showBackgroundPill ?: true) }
         val palette = listOf("#FFFFFF", "#FACC15", "#22D3EE", "#FB7185", "#4ADE80", "#F97316")
 
-        ModalBottomSheet(onDismissRequest = { showTextSheet = false }, containerColor = EditorSurface) {
-            Column(modifier = Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("Multi-Text & Custom Fonts", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                    TextButton(onClick = { editingId = null; textInput = ""; vm.selectTextLayer(null) }) { Text("+ New Layer", color = AccentCyan) }
-                }
-                if (state.textLayers.isNotEmpty()) {
-                    Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        state.textLayers.forEach { layer ->
-                            FilterChip(
-                                selected = layer.id == editingId,
-                                onClick = {
-                                    editingId = layer.id; textInput = layer.text; fontSize = layer.fontSizeSp.toFloat()
-                                    selectedColor = layer.colorHex; showPill = layer.showBackgroundPill; vm.selectTextLayer(layer.id)
-                                },
-                                label = { Text(layer.text, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                            )
-                        }
+        LongPlaySheet(onDismissRequest = { showTextSheet = false }) {
+            SheetTitle("Text") {
+                PillButton(text = "New text", icon = Icons.Default.Add, onClick = { editingId = null; textInput = ""; vm.selectTextLayer(null) })
+            }
+            if (state.textLayers.isNotEmpty()) {
+                Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    state.textLayers.forEach { layer ->
+                        ChoiceChip(
+                            label = layer.text,
+                            selected = layer.id == editingId,
+                            onClick = {
+                                editingId = layer.id; textInput = layer.text; fontSize = layer.fontSizeSp.toFloat()
+                                selectedColor = layer.colorHex; showPill = layer.showBackgroundPill; vm.selectTextLayer(layer.id)
+                            }
+                        )
                     }
                 }
-                OutlinedTextField(value = textInput, onValueChange = { textInput = it }, placeholder = { Text("Enter title, Hindi text, or watermark...") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    palette.forEach { hex ->
-                        val c = Color(AndroidColor.parseColor(hex))
-                        Box(modifier = Modifier.size(28.dp).clip(CircleShape).background(c).border(if (selectedColor == hex) 3.dp else 1.dp, if (selectedColor == hex) AccentCyan else Color.Gray, CircleShape).clickable { selectedColor = hex })
-                    }
-                    Spacer(Modifier.weight(1f))
-                    FilterChip(selected = showPill, onClick = { showPill = !showPill }, label = { Text("BG Box") })
+            }
+            OutlinedTextField(
+                value = textInput,
+                onValueChange = { textInput = it },
+                placeholder = { Text("Title, chapter name or watermark") },
+                singleLine = true,
+                textStyle = SwiftType.Body,
+                shape = FieldShape,
+                colors = longPlayFieldColors(),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                palette.forEach { hex ->
+                    val c = Color(AndroidColor.parseColor(hex))
+                    val isSelected = selectedColor == hex
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .border(if (isSelected) 3.dp else 1.dp, if (isSelected) Marigold else Groove, CircleShape)
+                            .padding(if (isSelected) 5.dp else 0.dp)
+                            .clip(CircleShape)
+                            .background(c)
+                            .selectable(selected = isSelected, role = Role.RadioButton, onClick = { selectedColor = hex })
+                    )
                 }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text(activeLayer?.customFontName?.let { "Font: $it" } ?: "Font: System Default", color = TextSecondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                    TextButton(onClick = { fontPicker.launch(arrayOf("font/ttf", "font/otf", "application/octet-stream", "*/*")) }) { Text("Import .TTF/.OTF", color = AccentCyan) }
+                Spacer(Modifier.weight(1f))
+                ChoiceChip(label = "Box", selected = showPill, onClick = { showPill = !showPill })
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    FieldLabel("Font")
+                    Text(activeLayer?.customFontName ?: "Default", style = SwiftType.BodySmall.copy(fontWeight = FontWeight.SemiBold), color = Paper, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                Text("Size: ${fontSize.toInt()}px", color = TextSecondary, fontSize = 12.sp)
-                Slider(value = fontSize, onValueChange = { fontSize = it }, valueRange = 24f..88f)
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                    if (editingId != null) {
-                        OutlinedButton(onClick = { vm.removeTextLayer(editingId!!); showTextSheet = false }, modifier = Modifier.weight(1f)) { Text("Delete", color = Color(0xFFFB7185)) }
-                    }
-                    Button(onClick = { vm.addOrUpdateTextLayer(editingId, textInput, fontSize.toInt(), selectedColor, showPill); showTextSheet = false }, colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.White), modifier = Modifier.weight(1f)) {
-                        Text(if (editingId != null) "Update Text" else "Add Text", fontWeight = FontWeight.Bold)
-                    }
+                QuietButton(
+                    text = "Use my font",
+                    onClick = { fontPicker.launch(arrayOf("font/ttf", "font/otf", "application/octet-stream", "*/*")) },
+                    color = Marigold
+                )
+            }
+            Column {
+                ValueLabel("Size", "${fontSize.toInt()} px")
+                Slider(value = fontSize, onValueChange = { fontSize = it }, valueRange = 24f..88f, colors = longPlaySliderColors())
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                if (editingId != null) {
+                    DangerOutlineButton(text = "Delete", onClick = { vm.removeTextLayer(editingId!!); showTextSheet = false }, modifier = Modifier.weight(1f).height(56.dp))
                 }
-                Spacer(Modifier.height(12.dp))
+                PrimaryButton(
+                    text = if (editingId != null) "Update text" else "Add text",
+                    onClick = { vm.addOrUpdateTextLayer(editingId, textInput, fontSize.toInt(), selectedColor, showPill); showTextSheet = false },
+                    modifier = Modifier.weight(1f)
+                )
             }
         }
     }
 
-    // Trim Sheet
+    // Trim without re-encoding.
     if (showTrimSheet) {
         val maxDur = (state.audioClip?.durationMs ?: state.visualClip?.durationMs ?: 10_000L).coerceAtLeast(1000L)
         val curStart = state.audioClip?.trimStartMs ?: state.visualClip?.trimStartMs ?: 0L
         val curEnd = state.audioClip?.trimEndMs ?: state.visualClip?.trimEndMs ?: maxDur
         var sliderRange by remember(maxDur, curStart, curEnd) { mutableStateOf(curStart.toFloat()..curEnd.toFloat()) }
 
-        ModalBottomSheet(onDismissRequest = { showTrimSheet = false }, containerColor = EditorSurface) {
-            Column(modifier = Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Lossless Trim", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("Start: ${formatTimecode(sliderRange.start.toLong())}", color = AccentCyan, fontSize = 13.sp)
-                    Text("End: ${formatTimecode(sliderRange.endInclusive.toLong())}", color = AccentCyan, fontSize = 13.sp)
-                }
-                RangeSlider(value = sliderRange, onValueChange = { sliderRange = it }, valueRange = 0f..maxDur.toFloat())
-                Text("Final Duration: ${formatTimecode((sliderRange.endInclusive - sliderRange.start).toLong())}", color = TextSecondary, fontSize = 12.sp)
-                Button(onClick = { vm.updateTrimRange(sliderRange.start.toLong(), sliderRange.endInclusive.toLong()); showTrimSheet = false }, colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.White), modifier = Modifier.fillMaxWidth()) {
-                    Text("Apply Trim", fontWeight = FontWeight.Bold)
-                }
-                Spacer(Modifier.height(12.dp))
-            }
+        LongPlaySheet(onDismissRequest = { showTrimSheet = false }) {
+            SheetTitle("Trim")
+            Text("Cuts without re-encoding, so applying it is instant.", style = SwiftType.BodySmall, color = Mist)
+            FactsCard(
+                facts = listOf(
+                    "Start" to formatClock(sliderRange.start.toLong()),
+                    "End" to formatClock(sliderRange.endInclusive.toLong()),
+                    "Length" to formatClock((sliderRange.endInclusive - sliderRange.start).toLong())
+                ),
+                color = Night
+            )
+            RangeSlider(value = sliderRange, onValueChange = { sliderRange = it }, valueRange = 0f..maxDur.toFloat(), colors = longPlaySliderColors())
+            PrimaryButton(
+                text = "Apply trim",
+                onClick = { vm.updateTrimRange(sliderRange.start.toLong(), sliderRange.endInclusive.toLong()); showTrimSheet = false },
+                modifier = Modifier.fillMaxWidth()
+            )
         }
     }
 
-    // Export Sheet
+    // Export settings.
     if (showExportSheet) {
-        ModalBottomSheet(onDismissRequest = { showExportSheet = false }, containerColor = EditorSurface) {
-            Column(modifier = Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Fast Export Settings", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                Text(
-                    when (state.visualClip?.type) {
-                        VisualType.STANDARD_VIDEO -> "Lossless Stream-Copy Cut (No Re-encode; Overlays/Filters skipped)"
-                        VisualType.LOOP_VIDEO -> "${state.exportSettings.targetWidth}×${state.exportSettings.targetHeight} • Loop Video + Stream Copy"
-                        else -> "${state.exportSettings.targetWidth}×${state.exportSettings.targetHeight} • " +
-                            if (state.hasAnimatedVisuals) "Animated Base-Loop + Stream Copy" else "1-FPS Base-Loop + Stream Copy"
-                    },
-                    color = AccentCyan,
-                    fontSize = 12.sp
-                )
-                OutlinedTextField(value = state.exportSettings.outputFileName, onValueChange = { name -> vm.updateOutputFileName(name) }, label = { Text("Output File Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutputContainer.entries.forEach { container ->
-                        FilterChip(selected = state.exportSettings.container == container, onClick = { vm.updateExportSettings { it.copy(container = container) } }, label = { Text(container.ext.uppercase()) })
-                    }
-                    ExportResolution.entries.forEach { res ->
-                        FilterChip(selected = state.exportSettings.resolution == res, onClick = { vm.updateExportSettings { it.copy(resolution = res) } }, label = { Text(res.label) })
-                    }
-                }
-                Button(onClick = { showExportSheet = false; vm.startExport() }, colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.White), modifier = Modifier.fillMaxWidth().height(48.dp)) {
-                    Text("Start Instant Export", fontWeight = FontWeight.Bold)
-                }
-                Spacer(Modifier.height(16.dp))
+        val settings = state.exportSettings
+        LongPlaySheet(onDismissRequest = { showExportSheet = false }) {
+            SheetTitle("Export")
+
+            val audioPart = if (state.needsAudioProcessing) "your audio is mixed once with your volume and music settings" else "your audio is copied as it is"
+            val (modeTitle, modeBody) = when (state.visualClip?.type) {
+                VisualType.STANDARD_VIDEO -> "Lossless cut" to "The video is cut without re-encoding, so it is quick. Overlays, text and filters are left out of this kind of export."
+                VisualType.LOOP_VIDEO -> "Fast mode" to "Your clip is looped without re-encoding, and $audioPart. A 10-hour video takes minutes, not hours."
+                VisualType.STATIC_IMAGE -> "Fast mode" to (
+                    if (state.hasAnimatedVisuals) "A short animated loop is drawn once and repeated, and $audioPart. A 10-hour video takes minutes, not hours."
+                    else "The picture is drawn once and looped, and $audioPart. A 10-hour video takes minutes, not hours."
+                    )
+                null -> "Nothing to export yet" to "Add a cover image or a video first. Tap Add media under the preview."
             }
+            CardSurface(color = Night, modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.padding(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    IconTile(Icons.Default.Bolt)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(modeTitle, style = SwiftType.Title, color = Paper)
+                        Text(modeBody, style = SwiftType.BodySmall, color = Mist)
+                    }
+                }
+            }
+
+            FactsCard(
+                facts = listOf(
+                    "Length" to formatClock(state.totalDurationMs),
+                    "Picture size" to "${settings.targetWidth}×${settings.targetHeight}"
+                ),
+                color = Night
+            )
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                FieldLabel("File name")
+                OutlinedTextField(
+                    value = settings.outputFileName,
+                    onValueChange = { name -> vm.updateOutputFileName(name) },
+                    singleLine = true,
+                    textStyle = SwiftType.Body,
+                    suffix = { Text(".${settings.container.ext}", style = SwiftType.Body) },
+                    shape = FieldShape,
+                    colors = longPlayFieldColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                FieldLabel("Format")
+                val containers = OutputContainer.entries
+                SegmentedControl(
+                    options = containers.map { it.ext.uppercase() },
+                    selectedIndex = containers.indexOf(settings.container),
+                    onSelect = { i -> vm.updateExportSettings { it.copy(container = containers[i]) } }
+                )
+                Text("MKV keeps MP3 and Opus audio without converting it.", style = SwiftType.Caption, color = Dim)
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                FieldLabel("Resolution")
+                val resolutions = ExportResolution.entries
+                SegmentedControl(
+                    options = resolutions.map { it.label },
+                    selectedIndex = resolutions.indexOf(settings.resolution),
+                    onSelect = { i -> vm.updateExportSettings { it.copy(resolution = resolutions[i]) } }
+                )
+            }
+            PrimaryButton(
+                text = "Export video",
+                onClick = { showExportSheet = false; vm.startExport() },
+                enabled = state.visualClip != null,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Text(
+                "Keeps going if you leave the app. You get a notification when it is done.",
+                style = SwiftType.Caption,
+                color = Dim,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth()
+            )
         }
     }
 }
 
 @Composable
-private fun DockButton(icon: ImageVector, label: String, onClick: () -> Unit) {
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier.bounceClick(0.90f, onClick)
+private fun EditorTopBar(
+    title: String,
+    subtitle: String,
+    canUndo: Boolean,
+    canRedo: Boolean,
+    canExport: Boolean,
+    onBack: () -> Unit,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
+    onExport: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Night)
+            .statusBarsPadding()
+            .height(60.dp)
+            .padding(start = 4.dp, end = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp)
     ) {
+        IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
+            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to Home", tint = Paper)
+        }
+        Column(Modifier.weight(1f)) {
+            Text(title, style = SwiftType.BodyStrong, color = Paper, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(subtitle, style = SwiftType.Caption, color = Mist, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        IconButton(onClick = onUndo, enabled = canUndo, modifier = Modifier.size(44.dp)) {
+            Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo", tint = if (canUndo) Paper else Groove, modifier = Modifier.size(22.dp))
+        }
+        IconButton(onClick = onRedo, enabled = canRedo, modifier = Modifier.size(44.dp)) {
+            Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "Redo", tint = if (canRedo) Paper else Groove, modifier = Modifier.size(22.dp))
+        }
         Box(
             modifier = Modifier
-                .size(48.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(Color(0xFF1A1A23)),
+                .padding(start = 6.dp)
+                .height(40.dp)
+                .clip(CircleShape)
+                .background(if (canExport) Marigold else Indigo)
+                .bounceClick(0.94f, onExport)
+                .padding(horizontal = 18.dp),
             contentAlignment = Alignment.Center
         ) {
-            Icon(icon, contentDescription = label, tint = TextPrimary.copy(alpha = 0.90f), modifier = Modifier.size(22.dp))
+            Text("Export", style = SwiftType.Button.copy(fontSize = 15.sp), color = if (canExport) Ink else Dim)
         }
-        Spacer(Modifier.height(6.dp))
-        Text(label, color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
     }
+}
+
+@Composable
+private fun DockButton(icon: ImageVector, label: String, count: Int = 0, onClick: () -> Unit) {
+    val text = if (count > 0) "$label $count" else label
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
+        modifier = Modifier
+            .width(60.dp)
+            .height(64.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick, onClickLabel = label)
+    ) {
+        Icon(icon, contentDescription = null, tint = Paper, modifier = Modifier.size(24.dp))
+        Text(
+            text,
+            style = SwiftType.Caption.copy(fontFeatureSettings = "tnum"),
+            color = if (count > 0) Marigold else Mist,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+/** Rows of a list inside a sheet, on Night so they stand apart from the Dusk sheet. */
+@Composable
+private fun ListCard(content: @Composable ColumnScope.() -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = 340.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .background(Night)
+            .verticalScroll(rememberScrollState()),
+        content = content
+    )
+}
+
+@Composable
+private fun TotalsRow(left: String, right: String) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(left, style = SwiftType.Label, color = Mist, modifier = Modifier.weight(1f))
+        Text(right, style = SwiftType.Label.copy(fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum"), color = Paper)
+    }
+}
+
+@Composable
+private fun EmptyListNote(text: String) {
+    Text(
+        text,
+        style = SwiftType.BodySmall,
+        color = Dim,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(Night)
+            .padding(18.dp)
+    )
+}
+
+private fun filterLabel(preset: ColorFilterPreset): String = when (preset) {
+    ColorFilterPreset.NONE -> "Original"
+    ColorFilterPreset.CINEMATIC -> "Cinematic"
+    ColorFilterPreset.WARM_GOLD -> "Warm gold"
+    ColorFilterPreset.COOL_NIGHT -> "Cool night"
+    ColorFilterPreset.VIVID -> "Vivid"
+    ColorFilterPreset.NOIR_BW -> "Black and white"
+}
+
+private fun backgroundLabel(style: CanvasBackgroundStyle): String = when (style) {
+    CanvasBackgroundStyle.BLUR -> "Blurred"
+    CanvasBackgroundStyle.BLACK -> "Black bars"
+    CanvasBackgroundStyle.CROP_FILL -> "Fill"
 }

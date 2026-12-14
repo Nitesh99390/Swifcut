@@ -79,8 +79,7 @@ fun PreviewCanvas(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .background(Color(0xFF050507))
-            .padding(8.dp),
+            .background(PreviewBlack),
         contentAlignment = Alignment.Center
     ) {
         var canvasSize by remember { mutableStateOf(IntSize(1, 1)) }
@@ -88,9 +87,7 @@ fun PreviewCanvas(
         Box(
             modifier = Modifier
                 .aspectRatio(state.exportSettings.aspectRatio.ratio)
-                .clip(RoundedCornerShape(10.dp))
-                .background(Color.Black)
-                .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(10.dp))
+                .background(PreviewBlack)
                 .onSizeChanged { canvasSize = it }
                 .clickable {
                     onSelectSticker(null)
@@ -116,10 +113,22 @@ fun PreviewCanvas(
                     modifier = Modifier.fillMaxSize()
                 )
             } else {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.clickable(onClick = onAddMediaClick)) {
-                    Icon(Icons.Default.AddPhotoAlternate, contentDescription = null, tint = AccentCyan, modifier = Modifier.size(46.dp))
-                    Spacer(Modifier.height(6.dp))
-                    Text("Tap to Add Image or Video", color = TextSecondary, fontSize = 13.sp)
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(20.dp))
+                        .clickable(onClick = onAddMediaClick)
+                        .padding(20.dp)
+                ) {
+                    Box(
+                        modifier = Modifier.size(56.dp).clip(RoundedCornerShape(18.dp)).background(Indigo),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.AddPhotoAlternate, contentDescription = null, tint = Marigold, modifier = Modifier.size(28.dp))
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Text("Add a cover image or a video", style = SwiftType.BodyStrong, color = Paper)
+                    Text("Tap here to pick one", style = SwiftType.Label.copy(fontWeight = FontWeight.Normal), color = Mist)
                 }
             }
 
@@ -138,21 +147,21 @@ fun PreviewCanvas(
             if (activeSnapX != null || activeSnapY != null) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     if (activeSnapX != null && abs(activeSnapX - 0.5f) < 0.01f) {
-                        drawLine(AccentCyan.copy(alpha = 0.65f), Offset(size.width / 2f, 0f), Offset(size.width / 2f, size.height), strokeWidth = 2f)
+                        drawLine(Marigold.copy(alpha = 0.7f), Offset(size.width / 2f, 0f), Offset(size.width / 2f, size.height), strokeWidth = 2f)
                     }
                     if (activeSnapY != null && abs(activeSnapY - 0.5f) < 0.01f) {
-                        drawLine(AccentCyan.copy(alpha = 0.65f), Offset(0f, size.height / 2f), Offset(size.width, size.height / 2f), strokeWidth = 2f)
+                        drawLine(Marigold.copy(alpha = 0.7f), Offset(0f, size.height / 2f), Offset(size.width, size.height / 2f), strokeWidth = 2f)
                     }
                 }
             }
 
-            // Built-in Glowing Neon Frame Border
+            // Neon frame, in the same cyan the export draws.
             if (state.exportSettings.neonFrameBorder) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(4.dp)
-                        .border(2.5.dp, AccentCyan.copy(alpha = 0.78f), RoundedCornerShape(6.dp))
+                        .border(2.5.dp, NeonCyan.copy(alpha = 0.78f), RoundedCornerShape(6.dp))
                 )
             }
 
@@ -167,7 +176,7 @@ fun PreviewCanvas(
                         .fillMaxWidth(0.28f)
                         .height(4.dp)
                         .clip(RoundedCornerShape(2.dp))
-                        .background(AccentCyan.copy(alpha = 0.85f))
+                        .background(NeonCyan.copy(alpha = 0.85f))
                 )
             }
 
@@ -184,7 +193,7 @@ fun PreviewCanvas(
                         .graphicsLayer { rotationZ = st.rotationDeg }
                         .width(stickerWidthDp.coerceAtLeast(36.dp))
                         .alpha(st.opacity)
-                        .then(if (isSelected) Modifier.border(1.5.dp, AccentCyan, RoundedCornerShape(4.dp)) else Modifier)
+                        .then(if (isSelected) Modifier.border(2.dp, Marigold, RoundedCornerShape(4.dp)) else Modifier)
                         .pointerInput(st.id, canvasSize) {
                             detectTransformGestures { _, pan, zoom, rotation ->
                                 onSelectSticker(st.id)
@@ -218,7 +227,7 @@ fun PreviewCanvas(
                 Box(
                     modifier = Modifier
                         .offset { IntOffset(offsetX, offsetY) }
-                        .then(if (isSelected) Modifier.border(1.5.dp, TrackTextPurple, RoundedCornerShape(6.dp)) else Modifier)
+                        .then(if (isSelected) Modifier.border(2.dp, Marigold, RoundedCornerShape(6.dp)) else Modifier)
                         .pointerInput(overlay.id, canvasSize) {
                             detectDragGestures(onDragStart = { onSelectText(overlay.id) }) { change, dragAmount ->
                                 change.consume()
@@ -243,63 +252,63 @@ fun PreviewCanvas(
             }
         }
 
-        // LibreCuts-style Floating Timecode Pill (Bottom-Left)
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .padding(start = 14.dp, bottom = 14.dp)
-                .clip(RoundedCornerShape(18.dp))
-                .background(Color.Black.copy(alpha = 0.72f))
-                .padding(horizontal = 12.dp, vertical = 5.dp)
-        ) {
-            Text(
-                text = "${formatTimecode(state.playheadMs)} / ${formatTimecode(state.totalDurationMs)}",
-                color = Color.White,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold
-            )
+        // In full screen the timeline is hidden, so the time moves onto the preview.
+        if (isFullscreen) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 12.dp, bottom = 12.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Dusk.copy(alpha = 0.85f))
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = "${formatClock(state.playheadMs)} / ${formatClock(state.totalDurationMs)}",
+                    style = SwiftType.Label.copy(fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum"),
+                    color = Paper
+                )
+            }
         }
 
-        // LibreCuts-style Circular Fullscreen Button (Bottom-Right)
         Box(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(end = 14.dp, bottom = 14.dp)
-                .size(36.dp)
-                .clip(androidx.compose.foundation.shape.CircleShape)
-                .background(Color.Black.copy(alpha = 0.65f))
+                .padding(end = 12.dp, bottom = 12.dp)
+                .size(40.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Dusk.copy(alpha = 0.85f))
                 .clickable(onClick = onToggleFullscreen),
             contentAlignment = Alignment.Center
         ) {
             Icon(
                 imageVector = if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
-                contentDescription = "Fullscreen",
-                tint = Color.White,
+                contentDescription = if (isFullscreen) "Leave full screen" else "Full screen",
+                tint = Paper,
                 modifier = Modifier.size(20.dp)
             )
         }
 
-        // Floating Quick-Action Pill when a Sticker or Text layer is selected
+        // Actions for the selected overlay or text.
         if (hasSelectedLayer) {
             Row(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = 6.dp)
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(Color(0xDD14141A))
-                    .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(20.dp))
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                    .padding(top = 10.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Dusk)
+                    .border(1.dp, Hairline, RoundedCornerShape(50))
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                IconButton(onClick = onCenterSelected, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.FilterCenterFocus, contentDescription = "Center", tint = AccentCyan, modifier = Modifier.size(18.dp))
+                IconButton(onClick = onCenterSelected, modifier = Modifier.size(40.dp)) {
+                    Icon(Icons.Default.FilterCenterFocus, contentDescription = "Center layer", tint = Paper, modifier = Modifier.size(20.dp))
                 }
-                IconButton(onClick = onEditSelected, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.Edit, contentDescription = "Edit", tint = TextPrimary, modifier = Modifier.size(18.dp))
+                IconButton(onClick = onEditSelected, modifier = Modifier.size(40.dp)) {
+                    Icon(Icons.Default.Edit, contentDescription = "Edit layer", tint = Paper, modifier = Modifier.size(20.dp))
                 }
-                IconButton(onClick = onDeleteSelected, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.Delete, contentDescription = "Delete", tint = Color(0xFFFB7185), modifier = Modifier.size(18.dp))
+                IconButton(onClick = onDeleteSelected, modifier = Modifier.size(40.dp)) {
+                    Icon(Icons.Default.DeleteOutline, contentDescription = "Delete layer", tint = Ember, modifier = Modifier.size(20.dp))
                 }
             }
         }

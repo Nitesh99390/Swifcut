@@ -27,6 +27,9 @@ object ExportController {
     /** The task whose progress is on screen. Null once it ends or is cancelled. */
     private var activeTask: ExportTask? = null
 
+    /** When [activeTask] started, stamped on every progress update for the "Time spent" readout. */
+    private var activeStartedAtMs = 0L
+
     /** Handed to the service the next time it starts. */
     private var pendingTask: ExportTask? = null
 
@@ -48,7 +51,8 @@ object ExportController {
             if (activeTask != null || runningJob?.isActive == true) return StartResult.BUSY
             activeTask = task
             pendingTask = task
-            _state.value = ExportState.Running(task.firstStage, 0, "", task.summary)
+            activeStartedAtMs = System.currentTimeMillis()
+            _state.value = ExportState.Running(task.firstStage, 0, "", task.summary, activeStartedAtMs)
         }
         val app = context.applicationContext
         return try {
@@ -104,7 +108,7 @@ object ExportController {
 
     internal fun reportProgress(task: ExportTask, running: ExportState.Running) {
         synchronized(lock) {
-            if (activeTask === task) _state.value = running
+            if (activeTask === task) _state.value = running.copy(startedAtMs = activeStartedAtMs)
         }
     }
 
