@@ -140,6 +140,17 @@ fun SwiftCutAppRoot(vm: EditorViewModel = viewModel()) {
             AnimatedSplashOverlay(onFinished = { showSplash = false })
         }
     }
+
+    // Shown at the root, not only in the editor: an export keeps running after the app is closed,
+    // and reopening SwiftCut lands on Home, where its progress or result should still appear.
+    if (!showSplash) {
+        ExportStatusDialogs(
+            exportState = state.exportState,
+            context = LocalContext.current,
+            onCancel = { vm.cancelExport() },
+            onDismiss = { vm.dismissExportResult() }
+        )
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -841,13 +852,6 @@ fun SwiftCutEditorScreen(vm: EditorViewModel = viewModel(), initialOpenBatch: Bo
             }
         }
     }
-
-    ExportStatusDialogs(
-        exportState = state.exportState,
-        context = context,
-        onCancel = { vm.cancelExport() },
-        onDismiss = { vm.dismissExportResult() }
-    )
 }
 
 @Composable
