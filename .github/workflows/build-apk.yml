@@ -3,13 +3,29 @@ name: Build Signed SwiftCut APK
 on:
   push:
     branches: [ main ]
+    # Pushing a tag like v1.0.06 builds the signed APK and publishes it as a GitHub Release.
+    tags: [ 'v*' ]
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      # Needed to create the GitHub Release on tag builds.
+      contents: write
+    env:
+      IS_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check tag matches versionName
+        if: env.IS_RELEASE_TAG == 'true'
+        run: |
+          VERSION_NAME=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' app/build.gradle.kts)
+          if [ "$GITHUB_REF_NAME" != "v$VERSION_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match versionName \"$VERSION_NAME\" in app/build.gradle.kts. Bump the version first, then tag v$VERSION_NAME."
+            exit 1
+          fi
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -34,6 +50,16 @@ jobs:
             echo "KEYSTORE_BASE64 secret not set yet - building Debug APK."
             echo "has_keystore=false" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Require signing secrets for releases
+        if: env.IS_RELEASE_TAG == 'true' && steps.keystore.outputs.has_keystore != 'true'
+        run: |
+          echo "::error::A release must be signed. Set the KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS and KEY_PASSWORD secrets."
+          exit 1
+
+      - name: Run unit tests before a release
+        if: env.IS_RELEASE_TAG == 'true'
+        run: gradle testDebugUnitTest
 
       - name: Build Signed Release APK
         if: steps.keystore.outputs.has_keystore == 'true'
@@ -61,3 +87,27 @@ jobs:
         with:
           name: SwiftCut-Debug-APK
           path: app/build/outputs/apk/debug/*.apk
+
+      - name: Publish GitHub Release
+        if: env.IS_RELEASE_TAG == 'true' && steps.keystore.outputs.has_keystore == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          apks=(app/build/outputs/apk/release/*.apk)
+          if [ "${#apks[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one release APK, found ${#apks[@]}: ${apks[*]}"
+            exit 1
+          fi
+          OUT="SwiftCut-${GITHUB_REF_NAME}-arm64-v8a.apk"
+          cp "${apks[0]}" "$OUT"
+          sha256sum "$OUT" > "$OUT.sha256"
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            # Re-run of the same tag: replace the files on the existing release.
+            gh release upload "$GITHUB_REF_NAME" "$OUT" "$OUT.sha256" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$OUT" "$OUT.sha256" \
+              --title "SwiftCut $GITHUB_REF_NAME" \
+              --generate-notes \
+              --verify-tag
+          fi
