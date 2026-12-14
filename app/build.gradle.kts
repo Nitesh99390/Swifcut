@@ -102,4 +102,7 @@ dependencies {
     implementation(libs.coil.video)
     implementation(libs.gson)
     implementation(libs.androidx.datastore.preferences)
+
+    testImplementation(libs.junit)
+    testImplementation(libs.mockito.core)
 }
