@@ -3,6 +3,7 @@ package com.swiftcut.editor
 import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color as AndroidColor
 import android.os.Build
@@ -66,6 +67,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.DefaultExtractorsFactory
@@ -293,14 +295,7 @@ fun SwiftCutEditorScreen(
         if (uri != null) vm.importCustomFontForSelectedText(uri)
     }
 
-    // Constant-bitrate seeking lets the player start an MP3 part from the middle (after a cut).
-    val exoPlayer = remember {
-        ExoPlayer.Builder(context)
-            .setMediaSourceFactory(
-                DefaultMediaSourceFactory(context, DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true))
-            )
-            .build()
-    }
+    val exoPlayer = remember { buildPreviewPlayer(context) }
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -1458,6 +1453,18 @@ private fun PictureDurationDialog(currentMs: Long, onDismiss: () -> Unit, onSet:
 }
 
 private const val TRIM_VIDEO = "video"
+
+/**
+ * The preview player. Constant-bitrate seeking lets it start an MP3 part from the middle (after a
+ * cut or trim); without it, MP3s that have no seek table can't be clipped.
+ */
+@androidx.annotation.OptIn(UnstableApi::class)
+private fun buildPreviewPlayer(context: Context): ExoPlayer =
+    ExoPlayer.Builder(context)
+        .setMediaSourceFactory(
+            DefaultMediaSourceFactory(context, DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true))
+        )
+        .build()
 
 /** The audio part playing at [ms] on the timeline, and how far into that part it is. */
 private fun playerPositionFor(state: EditorUiState, ms: Long): Pair<Int, Long> {
