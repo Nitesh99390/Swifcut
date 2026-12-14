@@ -25,7 +25,6 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.Locale
 import kotlin.coroutines.resume
-import kotlin.math.abs
 
 class FastRenderEngine(private val context: Context) {
 
@@ -79,8 +78,9 @@ class FastRenderEngine(private val context: Context) {
         }
 
         val startTime = System.currentTimeMillis()
-        val safeName = settings.outputFileName.ifBlank { "SwiftCut_${System.currentTimeMillis()}" }
-            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val safeName = FfmpegCommands.sanitizeFileName(
+            settings.outputFileName.ifBlank { "SwiftCut_${System.currentTimeMillis()}" }
+        )
         val fileName = "$safeName.${settings.container.ext}"
 
         val tempOutputFile = File(context.cacheDir, "swiftcut_export_$fileName")
@@ -142,78 +142,9 @@ class FastRenderEngine(private val context: Context) {
         )
     }
 
-    /**
-     * Unified Canvas + Filter + Stickers/GIFs + Neon FX + Multi-Text filter_complex builder
-     * shared by Static Image, Loop Video, and HD Thumbnail modes so preview matches export 1:1!
-     */
-    private fun buildUnifiedVisualFilterGraph(
-        settings: ExportSettings,
-        preparedStickers: List<Pair<StickerOverlay, String>>,
-        textLayers: List<TextOverlay>,
-        baseFps: Int,
-        baseDurSec: Int,
-        includeAnimatedNeonBar: Boolean
-    ): Pair<String, String> {
-        val w = settings.targetWidth
-        val h = settings.targetHeight
-        val fc = StringBuilder()
-
-        if (settings.backgroundStyle == CanvasBackgroundStyle.BLUR) {
-            fc.append("[0:v]format=yuv420p,split=2[bg][fg];")
-            fc.append("[bg]scale=$w:$h:force_original_aspect_ratio=increase,crop=$w:$h,boxblur=10:2[bgb];")
-            fc.append("[fg]scale=$w:$h:force_original_aspect_ratio=decrease[fgs];")
-            fc.append("[bgb][fgs]overlay=(W-w)/2:(H-h)/2[v0];")
-        } else if (settings.backgroundStyle == CanvasBackgroundStyle.CROP_FILL) {
-            fc.append("[0:v]format=yuv420p,scale=$w:$h:force_original_aspect_ratio=increase,crop=$w:$h[v0];")
-        } else {
-            fc.append("[0:v]format=yuv420p,scale=$w:$h:force_original_aspect_ratio=decrease,pad=$w:$h:(ow-iw)/2:(oh-ih)/2:black[v0];")
-        }
-
-        var currentTag = "[v0]"
-        settings.colorFilter.ffmpegFilter?.let { cf ->
-            fc.append("$currentTag$cf[vcol];")
-            currentTag = "[vcol]"
-        }
-
-        preparedStickers.forEachIndexed { idx, (st, _) ->
-            val inputIdx = idx + 1
-            val targetStW = ((w * st.widthFraction).toInt().coerceAtLeast(32) / 2) * 2
-            val alphaPart = if (st.opacity < 0.99f) {
-                ",format=rgba,colorchannelmixer=aa=${String.format(Locale.US, "%.2f", st.opacity)}"
-            } else ",format=rgba"
-            val rotPart = if (abs(st.rotationDeg) > 1f) {
-                val rad = String.format(Locale.US, "%.4f", Math.toRadians(st.rotationDeg.toDouble()))
-                ",rotate=$rad:c=none:ow=rotw($rad):oh=roth($rad)"
-            } else ""
-            fc.append("[$inputIdx:v]scale=$targetStW:-2$alphaPart$rotPart[st$idx];")
-            val xExpr = "(W*${String.format(Locale.US, "%.3f", st.normalizedX)}-w/2)"
-            val yExpr = "(H*${String.format(Locale.US, "%.3f", st.normalizedY)}-h/2)"
-            fc.append("$currentTag[st$idx]overlay=x=$xExpr:y=$yExpr:shortest=1[vst$idx];")
-            currentTag = "[vst$idx]"
-        }
-
-        if (includeAnimatedNeonBar && settings.animatedNeonBar) {
-            val barW = (((w * 0.28f).toInt().coerceAtLeast(120)) / 2) * 2
-            fc.append("color=c=0x22D3EE@0.85:s=${barW}x8:r=$baseFps,format=rgba[nbar];")
-            fc.append("$currentTag[nbar]overlay=x='(W-w)/2+(W*0.32)*sin(2*PI*t/$baseDurSec)':y=H-22:shortest=1[vbar];")
-            currentTag = "[vbar]"
-        }
-
-        if (settings.neonFrameBorder) {
-            fc.append("${currentTag}drawbox=x=12:y=12:w=iw-24:h=ih-24:color=0x22D3EE@0.75:t=5[vfrm];")
-            currentTag = "[vfrm]"
-        }
-
-        val textFilters = textLayers.mapIndexedNotNull { idx, t -> buildDrawtextFilter(t, h, idx) }
-        if (textFilters.isNotEmpty()) {
-            fc.append("$currentTag${textFilters.joinToString(",")},format=yuv420p[vout]")
-            currentTag = "[vout]"
-        } else if (fc.endsWith(";")) {
-            fc.deleteCharAt(fc.length - 1)
-        }
-
-        return Pair(fc.toString(), currentTag)
-    }
+    /** Writes each non-blank text layer to a UTF-8 file and returns its `drawtext` filter. */
+    private fun buildTextFilters(textLayers: List<TextOverlay>, targetHeight: Int): List<String> =
+        textLayers.mapIndexedNotNull { idx, t -> buildDrawtextFilter(t, targetHeight, idx) }
 
     private suspend fun exportStaticImageWithBaseLoop(
         visual: VisualClip,
@@ -229,12 +160,12 @@ class FastRenderEngine(private val context: Context) {
             return RenderOutcome.Failure("Add an audio track to generate a long video from an image.")
         }
 
-        val hasMotion = stickers.any { it.isAnimatedGif } || settings.animatedNeonBar
-        val baseFps = if (hasMotion) 15 else 1
-        val baseDurSec = if (hasMotion) 6 else 10
+        val timing = FfmpegCommands.baseLoopTiming(stickers, settings)
+        val hasMotion = timing.hasMotion
+        val baseDurSec = timing.durationSec
 
         onProgress(
-            if (hasMotion) "Baking animated base loop (${baseFps}fps)..." else "Preparing 1-FPS base loop...",
+            if (hasMotion) "Baking animated base loop (${timing.fps}fps)..." else "Preparing 1-FPS base loop...",
             5,
             ""
         )
@@ -245,25 +176,14 @@ class FastRenderEngine(private val context: Context) {
         val preparedStickers = prepareStickersToCache(stickers, "swiftcut_st_")
         val baseClip = File(context.cacheDir, "swiftcut_base_loop.mp4")
 
-        val inputs = StringBuilder("-loop 1 -framerate $baseFps -i \"$imagePath\" ")
-        preparedStickers.forEach { (st, path) ->
-            if (st.isAnimatedGif) inputs.append("-ignore_loop 0 -i \"$path\" ")
-            else inputs.append("-loop 1 -framerate $baseFps -i \"$path\" ")
-        }
-
-        val (fc, outTag) = buildUnifiedVisualFilterGraph(
+        val step1Cmd = FfmpegCommands.stillImageBaseLoopCommand(
+            imagePath = imagePath,
+            stickers = preparedStickers,
+            textFilters = buildTextFilters(textLayers, settings.targetHeight),
             settings = settings,
-            preparedStickers = preparedStickers,
-            textLayers = textLayers,
-            baseFps = baseFps,
-            baseDurSec = baseDurSec,
-            includeAnimatedNeonBar = true
+            timing = timing,
+            outputPath = baseClip.absolutePath
         )
-
-        val tuneArg = if (hasMotion) "" else "-tune stillimage"
-        val step1Cmd = "-y $inputs -t $baseDurSec " +
-            "-filter_complex \"$fc\" -map \"$outTag\" " +
-            "-c:v libx264 $tuneArg -preset ultrafast -r $baseFps -g ${baseFps * 2} -pix_fmt yuv420p -an \"${baseClip.absolutePath}\""
 
         val step1Res = runFfmpegWithFallback(step1Cmd, totalDurationMs = baseDurSec * 1000L) { pct, spd ->
             onProgress(
@@ -311,38 +231,19 @@ class FastRenderEngine(private val context: Context) {
         var loopSourcePath = videoInput
         var tempPreparedLoop: File? = null
 
-        val activeTexts = textLayers.filter { it.text.isNotBlank() }
-        val needsBake = stickers.isNotEmpty() ||
-            activeTexts.isNotEmpty() ||
-            settings.colorFilter != ColorFilterPreset.NONE ||
-            settings.animatedNeonBar ||
-            settings.neonFrameBorder ||
-            settings.backgroundStyle == CanvasBackgroundStyle.BLUR
-
-        if (needsBake) {
+        if (FfmpegCommands.loopNeedsBake(stickers, textLayers, settings)) {
             onProgress("Baking effects onto short loop...", 10, "")
             val prepared = File(context.cacheDir, "swiftcut_prepared_loop.mp4")
             val preparedStickers = prepareStickersToCache(stickers, "swiftcut_vst_")
-            val loopDurSec = ((visual.durationMs / 1000L).toInt()).coerceIn(2, 60)
 
-            val inputs = StringBuilder("-i \"$videoInput\" ")
-            preparedStickers.forEach { (st, path) ->
-                if (st.isAnimatedGif) inputs.append("-ignore_loop 0 -i \"$path\" ")
-                // FIX: Always add -loop 1 for static PNG stickers so overlay shortest=1 never truncates to 1 frame!
-                else inputs.append("-loop 1 -framerate 30 -i \"$path\" ")
-            }
-
-            val (fc, outTag) = buildUnifiedVisualFilterGraph(
+            val bakeCmd = FfmpegCommands.loopBakeCommand(
+                videoInput = videoInput,
+                stickers = preparedStickers,
+                textFilters = buildTextFilters(textLayers, settings.targetHeight),
                 settings = settings,
-                preparedStickers = preparedStickers,
-                textLayers = textLayers,
-                baseFps = 30,
-                baseDurSec = loopDurSec,
-                includeAnimatedNeonBar = true
+                loopDurSec = FfmpegCommands.loopBakeDurationSec(visual.durationMs),
+                outputPath = prepared.absolutePath
             )
-
-            val bakeCmd = "-y $inputs -filter_complex \"$fc\" -map \"$outTag\" " +
-                "-c:v h264_mediacodec -b:v 4M -pix_fmt yuv420p -an \"${prepared.absolutePath}\""
 
             val bakeRes = runFfmpegWithFallback(bakeCmd, totalDurationMs = visual.durationMs.coerceAtLeast(1000L)) { pct, spd ->
                 onProgress("Baking effects onto short loop...", 10 + (pct * 0.25).toInt(), spd)
@@ -375,6 +276,8 @@ class FastRenderEngine(private val context: Context) {
      * The muxed video is about (loop size x number of loops) + audio, and for a moment it exists twice
      * while it is copied into Movies/SwiftCut. A 10-hour export from a still image is several GB, so
      * check for that room before muxing rather than failing part-way with an FFmpeg disk error.
+     * When the audio is re-encoded, the encoded AAC also sits in the cache during the mux; the
+     * peak (video + 2 x audio) is still below the 2 x (video + audio) checked here.
      */
     private fun checkSpaceForMux(
         loopBytes: Long,
@@ -388,7 +291,7 @@ class FastRenderEngine(private val context: Context) {
         if (loopBytes <= 0L || loopDurationMs <= 1000L) return null
         val targetDurMs = (audio.trimEndMs - audio.trimStartMs).coerceAtLeast(1000L)
         val videoBytes = (loopBytes.toDouble() * targetDurMs / loopDurationMs).toLong()
-        val reencodesAudio = needsAudioFx(audio, bgm) || resolveAudioCodecArg(audio, container) != "-c:a copy"
+        val reencodesAudio = FfmpegCommands.needsAudioReencode(audio, bgm, container)
         val sourceAudioBytes = querySizeBytes(audio.uri)
         val audioBytes = if (!reencodesAudio && sourceAudioBytes > 0L && audio.durationMs > 0L) {
             (sourceAudioBytes.toDouble() * targetDurMs / audio.durationMs).toLong()
@@ -397,9 +300,6 @@ class FastRenderEngine(private val context: Context) {
         }
         return checkFreeSpace(2 * (videoBytes + audioBytes) + SPACE_MARGIN_BYTES, "save this video")
     }
-
-    private fun needsAudioFx(audio: AudioClip, bgm: BgmClip?): Boolean =
-        bgm != null || abs(audio.volume - 1.0f) > 0.05f || audio.fadeInSec > 0 || audio.fadeOutSec > 0
 
     private suspend fun muxVideoWithAudioStudio(
         loopVideoPath: String,
@@ -480,44 +380,58 @@ class FastRenderEngine(private val context: Context) {
         onProgress: (String, Int, String) -> Unit
     ): RenderOutcome {
         val targetDurMs = (audio.trimEndMs - audio.trimStartMs).coerceAtLeast(1000L)
-        val targetDurSec = targetDurMs / 1000.0
-        val trimArgs = buildAudioTrimArgs(audio)
-        val movFlags = if (settings.container == OutputContainer.MP4) "-movflags +faststart" else ""
-        val needsAudioFx = needsAudioFx(audio, bgm)
 
-        val cmd = if (!needsAudioFx) {
-            val audioCodecArg = resolveAudioCodecArg(audio, settings.container)
-            "-y -stream_loop -1 -i \"$loopVideoPath\" $trimArgs -i \"$audioPath\" " +
-                "-map 0:v:0 -map 1:a:0 -c:v copy $audioCodecArg -shortest $movFlags \"${outputFile.absolutePath}\""
-        } else {
-            val mainChain = mutableListOf<String>()
-            if (abs(audio.volume - 1.0f) > 0.05f) {
-                mainChain.add("volume=${String.format(Locale.US, "%.2f", audio.volume)}")
-            }
-            if (audio.fadeInSec > 0) {
-                mainChain.add("afade=t=in:st=0:d=${audio.fadeInSec}")
-            }
-            if (audio.fadeOutSec > 0 && targetDurSec > audio.fadeOutSec + 1.0) {
-                val fadeOutStart = String.format(Locale.US, "%.2f", targetDurSec - audio.fadeOutSec)
-                mainChain.add("afade=t=out:st=$fadeOutStart:d=${audio.fadeOutSec}")
-            }
-            val mainFilter = if (mainChain.isEmpty()) "anull" else mainChain.joinToString(",")
-
-            if (bgm != null && !bgmPath.isNullOrBlank()) {
-                val bgmVol = String.format(Locale.US, "%.2f", bgm.volume)
-                // FIX: normalize=0 prevents amix from halving (-6dB) the main audiobook voice!
-                val afc = "[1:a]$mainFilter[a1];[2:a]volume=$bgmVol[a2];[a1][a2]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
-                "-y -stream_loop -1 -i \"$loopVideoPath\" $trimArgs -i \"$audioPath\" -stream_loop -1 -i \"$bgmPath\" " +
-                    "-filter_complex \"$afc\" -map 0:v:0 -map \"[aout]\" -c:v copy -c:a aac -b:a 128k -shortest $movFlags \"${outputFile.absolutePath}\""
-            } else {
-                "-y -stream_loop -1 -i \"$loopVideoPath\" $trimArgs -i \"$audioPath\" " +
-                    "-map 0:v:0 -map 1:a:0 -c:v copy -af \"$mainFilter\" -c:a aac -b:a 128k -shortest $movFlags \"${outputFile.absolutePath}\""
+        if (!FfmpegCommands.needsAudioReencode(audio, bgm, settings.container)) {
+            val cmd = FfmpegCommands.muxCopyCommand(
+                loopVideoPath = loopVideoPath,
+                audioPath = audioPath,
+                trimArgs = FfmpegCommands.audioTrimArgs(audio),
+                container = settings.container,
+                outputPath = outputFile.absolutePath
+            )
+            return runFfmpegAsync(cmd, totalDurationMs = targetDurMs) { pct, spd ->
+                onProgress("Instant Stream-Copy Muxing...", progressOffset + ((pct * progressSpan) / 100), spd)
             }
         }
 
-        val label = if (needsAudioFx) "Mixing Audio Studio + Stream-Copy Video..." else "Instant Stream-Copy Muxing..."
-        return runFfmpegAsync(cmd, totalDurationMs = targetDurMs) { pct, spd ->
-            onProgress(label, progressOffset + ((pct * progressSpan) / 100), spd)
+        // Encoding the audio in the same command as the endlessly looped, stream-copied video makes
+        // FFmpeg's -shortest overshoot: the video runs on, frozen and silent, after the audio ends
+        // (FFmpeg 8.0: a 30 min MP3 gave a 33.7 min video). So encode the audio to AAC first, then
+        // mux both by stream copy, which ends exactly with the audio.
+        val encodedAudio = File(context.cacheDir, "swiftcut_audio_mix.m4a")
+        try {
+            val encodeSpan = progressSpan * 85 / 100
+            val encodeLabel = if (FfmpegCommands.needsAudioFx(audio, bgm)) "Mixing Audio Studio..." else "Encoding audio to AAC..."
+            val encodeRes = runFfmpegAsync(
+                FfmpegCommands.audioEncodeCommand(
+                    audioPath = audioPath,
+                    bgmPath = bgmPath,
+                    audio = audio,
+                    bgm = bgm,
+                    outputPath = encodedAudio.absolutePath
+                ),
+                totalDurationMs = targetDurMs
+            ) { pct, spd ->
+                onProgress(encodeLabel, progressOffset + ((pct * encodeSpan) / 100), spd)
+            }
+            if (encodeRes !is RenderOutcome.Success) return encodeRes
+
+            val muxCmd = FfmpegCommands.muxCopyCommand(
+                loopVideoPath = loopVideoPath,
+                audioPath = encodedAudio.absolutePath,
+                trimArgs = "",
+                container = settings.container,
+                outputPath = outputFile.absolutePath
+            )
+            return runFfmpegAsync(muxCmd, totalDurationMs = targetDurMs) { pct, spd ->
+                onProgress(
+                    "Stream-Copy Muxing...",
+                    progressOffset + encodeSpan + ((pct * (progressSpan - encodeSpan)) / 100),
+                    spd
+                )
+            }
+        } finally {
+            encodedAudio.delete()
         }
     }
 
@@ -531,22 +445,19 @@ class FastRenderEngine(private val context: Context) {
         val videoInput = resolveDirectSafPath(visual.uri)
             ?: return RenderOutcome.Failure("Could not access video file.")
 
-        val startSec = String.format(Locale.US, "%.3f", visual.trimStartMs / 1000.0)
-        val durSec = String.format(Locale.US, "%.3f", (visual.trimEndMs - visual.trimStartMs).coerceAtLeast(500L) / 1000.0)
-        val movFlags = if (settings.container == OutputContainer.MP4) "-movflags +faststart" else ""
-
-        val cmd = if (audio != null) {
-            val audioInput = resolveDirectSafPath(audio.uri)
-                ?: return RenderOutcome.Failure("Could not access audio file.")
-            val audioCodecArg = resolveAudioCodecArg(audio, settings.container)
-            // With an audio track loaded, the editor's trim handles trim the audio (see
-            // EditorViewModel.updateTrimRange), so that trim has to be applied here too.
-            val audioTrimArgs = buildAudioTrimArgs(audio)
-            "-y -ss $startSec -t $durSec -i \"$videoInput\" $audioTrimArgs -i \"$audioInput\" " +
-                "-map 0:v:0 -map 1:a:0 -c:v copy $audioCodecArg -shortest $movFlags \"${outputFile.absolutePath}\""
-        } else {
-            "-y -ss $startSec -t $durSec -i \"$videoInput\" -c copy $movFlags \"${outputFile.absolutePath}\""
+        // With an audio track loaded, the editor's trim handles trim the audio (see
+        // EditorViewModel.updateTrimRange), so the command applies that trim too.
+        val audioInput = audio?.let {
+            resolveDirectSafPath(it.uri) ?: return RenderOutcome.Failure("Could not access audio file.")
         }
+        val cmd = FfmpegCommands.standardVideoCommand(
+            videoInput = videoInput,
+            visual = visual,
+            audio = audio,
+            audioInput = audioInput,
+            container = settings.container,
+            outputPath = outputFile.absolutePath
+        )
 
         return runFfmpegAsync(cmd, totalDurationMs = (visual.trimEndMs - visual.trimStartMs).coerceAtLeast(1000L)) { pct, spd ->
             onProgress("Lossless Stream Copy...", (pct * 0.95).toInt(), spd)
@@ -565,24 +476,20 @@ class FastRenderEngine(private val context: Context) {
             ?: return@withContext RenderOutcome.Failure("Could not decode image.")
 
         val preparedStickers = prepareStickersToCache(stickers, "swiftcut_tst_")
-        val inputs = StringBuilder("-i \"$imagePath\" ")
-        preparedStickers.forEach { (_, path) -> inputs.append("-i \"$path\" ") }
 
-        val (fc, outTag) = buildUnifiedVisualFilterGraph(
-            settings = settings,
-            preparedStickers = preparedStickers,
-            textLayers = textLayers,
-            baseFps = 1,
-            baseDurSec = 1,
-            includeAnimatedNeonBar = false
-        )
-
-        val safeName = settings.outputFileName.ifBlank { "SwiftCut_Thumb_${System.currentTimeMillis()}" }
-            .replace(Regex("[^a-zA-Z0-9._-]"), "_") + "_thumb.jpg"
+        val safeName = FfmpegCommands.sanitizeFileName(
+            settings.outputFileName.ifBlank { "SwiftCut_Thumb_${System.currentTimeMillis()}" }
+        ) + "_thumb.jpg"
         val tempThumb = File(context.cacheDir, "swiftcut_thumb_out.jpg")
         if (tempThumb.exists()) tempThumb.delete()
 
-        val cmd = "-y $inputs -filter_complex \"$fc\" -map \"$outTag\" -frames:v 1 -q:v 2 \"${tempThumb.absolutePath}\""
+        val cmd = FfmpegCommands.thumbnailCommand(
+            imagePath = imagePath,
+            stickers = preparedStickers,
+            textFilters = buildTextFilters(textLayers, settings.targetHeight),
+            settings = settings,
+            outputPath = tempThumb.absolutePath
+        )
         val res = runFfmpegAsync(cmd, totalDurationMs = 1000L) { _, _ -> }
         if (res !is RenderOutcome.Success || !tempThumb.exists()) {
             return@withContext if (res is RenderOutcome.Failure) res else RenderOutcome.Failure("Thumbnail export failed.")
@@ -653,9 +560,9 @@ class FastRenderEngine(private val context: Context) {
             onProgress("Checking chapter formats...", 9, "")
             var concatRes: RenderOutcome = RenderOutcome.Failure("Chapters need re-encoding.")
             if (canJoinWithoutReencode(tempPaths)) {
-                listFile.writeText(tempPaths.joinToString("") { "file '${it.replace("'", "'\\''")}'\n" })
+                listFile.writeText(FfmpegCommands.concatListContent(tempPaths))
                 concatRes = runFfmpegAsync(
-                    "-y -f concat -safe 0 -i \"${listFile.absolutePath}\" -map 0:a:0 -c:a copy \"${mergedAudio.absolutePath}\"",
+                    FfmpegCommands.chapterConcatDemuxerCommand(listFile.absolutePath, mergedAudio.absolutePath),
                     totalDurationMs = totalDurMs
                 ) { pct, spd -> onProgress("Joining chapters (lossless)...", 10 + (pct * 0.20).toInt(), spd) }
             }
@@ -663,7 +570,7 @@ class FastRenderEngine(private val context: Context) {
 
             if (concatRes !is RenderOutcome.Success) {
                 concatRes = runFfmpegAsync(
-                    buildChapterConcatFilterCommand(tempPaths, mergedAudio),
+                    FfmpegCommands.chapterConcatFilterCommand(tempPaths, mergedAudio.absolutePath),
                     totalDurationMs = totalDurMs
                 ) { pct, spd -> onProgress("Joining chapters (AAC)...", 10 + (pct * 0.20).toInt(), spd) }
             }
@@ -731,21 +638,6 @@ class FastRenderEngine(private val context: Context) {
         return true
     }
 
-    /**
-     * Joins chapters with the concat filter. Each chapter's first audio stream (cover art is ignored)
-     * is converted to 44.1 kHz stereo before joining, so mixed formats and sample rates work.
-     */
-    private fun buildChapterConcatFilterCommand(paths: List<String>, output: File): String {
-        val inputs = paths.joinToString(" ") { "-i \"$it\"" }
-        val fc = StringBuilder()
-        paths.indices.forEach { i ->
-            fc.append("[$i:a:0]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[c$i];")
-        }
-        paths.indices.forEach { i -> fc.append("[c$i]") }
-        fc.append("concat=n=${paths.size}:v=0:a=1[aout]")
-        return "-y $inputs -filter_complex \"$fc\" -map \"[aout]\" -c:a aac -b:a 128k \"${output.absolutePath}\""
-    }
-
     private fun probeDurationMs(path: String): Long? {
         val seconds = runCatching {
             FFprobeKit.getMediaInformation(path)?.mediaInformation?.duration?.toDoubleOrNull()
@@ -771,11 +663,10 @@ class FastRenderEngine(private val context: Context) {
         onProgress: (Int, String) -> Unit
     ): RenderOutcome {
         val primary = runFfmpegAsync(command, totalDurationMs, onProgress)
-        if (primary is RenderOutcome.Failure && command.contains("h264_mediacodec")) {
-            val swCmd = command
-                .replace("-c:v h264_mediacodec -b:v 4M", "-c:v libx264 -preset ultrafast -crf 23")
-                .replace("h264_mediacodec", "libx264 -preset ultrafast")
-            return runFfmpegAsync(swCmd, totalDurationMs, onProgress)
+        if (primary is RenderOutcome.Failure) {
+            FfmpegCommands.softwareEncoderFallback(command)?.let { swCmd ->
+                return runFfmpegAsync(swCmd, totalDurationMs, onProgress)
+            }
         }
         return primary
     }
@@ -805,10 +696,6 @@ class FastRenderEngine(private val context: Context) {
         return File("/system/fonts").listFiles()
             ?.firstOrNull { it.isFile && it.name.endsWith(".ttf", ignoreCase = true) }
             ?.absolutePath
-    }
-
-    private fun containsDevanagari(text: String): Boolean {
-        return text.any { ch -> ch in '\u0900'..'\u097F' }
     }
 
     private fun normalizeImageToJpg(uri: Uri, targetName: String): String? {
@@ -982,41 +869,14 @@ class FastRenderEngine(private val context: Context) {
         if (textOverlay.text.isBlank()) return null
         val fontPath = when {
             !textOverlay.customFontPath.isNullOrBlank() && File(textOverlay.customFontPath).exists() -> textOverlay.customFontPath
-            containsDevanagari(textOverlay.text) && defaultDevanagariFontPath != null -> defaultDevanagariFontPath
+            FfmpegCommands.containsDevanagari(textOverlay.text) && defaultDevanagariFontPath != null -> defaultDevanagariFontPath
             defaultLatinFontPath != null -> defaultLatinFontPath
             else -> null
         }
-        val scaledFontPx = (textOverlay.fontSizeSp * (targetHeight / 1080f)).toInt().coerceAtLeast(16)
-        // Write text to UTF-8 textfile so quotes, %, :, brackets, and Hindi/Devanagari NEVER break FFmpeg syntax
+        // Write text to a UTF-8 textfile so quotes, %, :, brackets and Hindi/Devanagari never break FFmpeg syntax
         val textFile = File(context.cacheDir, "swiftcut_txt_${index}.txt")
         textFile.writeText(textOverlay.text, Charsets.UTF_8)
-        val xExpr = "(w*${String.format(Locale.US, "%.3f", textOverlay.normalizedX)}-text_w/2)"
-        val yExpr = "(h*${String.format(Locale.US, "%.3f", textOverlay.normalizedY)}-text_h/2)"
-        val boxPart = if (textOverlay.showBackgroundPill) ":box=1:boxcolor=black@0.55:boxborderw=14" else ""
-        val fontPart = if (fontPath != null) ":fontfile='$fontPath'" else ""
-        return "drawtext=textfile='${textFile.absolutePath}':expansion=none$fontPart:fontcolor=${textOverlay.colorHex}:fontsize=$scaledFontPx:x=$xExpr:y=$yExpr$boxPart"
-    }
-
-    private fun resolveAudioCodecArg(audio: AudioClip, container: OutputContainer): String {
-        val mime = audio.mimeType.lowercase(Locale.US)
-        val isMp4SafeAudio = mime.contains("mp4") || mime.contains("aac") || mime.contains("m4a")
-        return when {
-            container == OutputContainer.MKV -> "-c:a copy"
-            isMp4SafeAudio -> "-c:a copy"
-            else -> "-c:a aac -b:a 128k"
-        }
-    }
-
-    private fun buildAudioTrimArgs(audio: AudioClip): String {
-        val sb = StringBuilder()
-        if (audio.trimStartMs > 0L) {
-            sb.append("-ss ").append(String.format(Locale.US, "%.3f", audio.trimStartMs / 1000.0)).append(" ")
-        }
-        if (audio.trimEndMs > audio.trimStartMs && audio.trimEndMs < audio.durationMs) {
-            val dur = (audio.trimEndMs - audio.trimStartMs) / 1000.0
-            sb.append("-t ").append(String.format(Locale.US, "%.3f", dur))
-        }
-        return sb.toString().trim()
+        return FfmpegCommands.drawtextFilter(textOverlay, targetHeight, textFile.absolutePath, fontPath)
     }
 
     private fun resolveDirectSafPath(uri: Uri): String? {
@@ -1046,15 +906,6 @@ class FastRenderEngine(private val context: Context) {
         }
     }
 
-    private fun escapeDrawtext(text: String): String {
-        return text
-            .replace("\\", "\\\\")
-            .replace(":", "\\:")
-            .replace("'", "\\'")
-            .replace("\"", "\\\"")
-            .replace("%", "%%")
-    }
-
     private suspend fun runFfmpegAsync(
         command: String,
         totalDurationMs: Long,
@@ -1078,8 +929,7 @@ class FastRenderEngine(private val context: Context) {
             },
             { },
             { stats ->
-                val timeMs = stats.time.toLong()
-                val pct = if (totalDurationMs > 0L) ((timeMs * 100) / totalDurationMs).toInt().coerceIn(0, 99) else 0
+                val pct = FfmpegCommands.progressPercent(stats.time.toLong(), totalDurationMs)
                 val speed = if (stats.speed > 0f) String.format(Locale.US, "%.1fx", stats.speed) else ""
                 onProgress(pct, speed)
             }
