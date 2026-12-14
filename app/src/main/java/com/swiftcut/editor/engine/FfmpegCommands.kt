@@ -224,7 +224,7 @@ internal object FfmpegCommands {
     }
 
     // ---------------------------------------------------------------------------------------------
-    // Mux: loop the video with -stream_loop -1 against the long audio, stream-copying the video
+    // Mux: loop the video with -stream_loop -1 against the long audio, stream-copying both
     // ---------------------------------------------------------------------------------------------
 
     /** True when the narration's volume or fades change, or background music is mixed in. */
@@ -255,28 +255,43 @@ internal object FfmpegCommands {
         return sb.toString().trim()
     }
 
+    /** True when the audio can't be stream-copied into the output as-is. */
+    fun needsAudioReencode(audio: AudioClip, bgm: BgmClip?, container: OutputContainer): Boolean =
+        needsAudioFx(audio, bgm) || audioCodecArg(audio, container) != "-c:a copy"
+
     /**
-     * Loops [loopVideoPath] for the length of the (trimmed) audio. Without audio effects both streams
-     * are copied; otherwise the narration is filtered (and mixed with [bgmPath] when given) into AAC.
+     * Loops [loopVideoPath] for the length of [audioPath], stream-copying both. [trimArgs] are the
+     * audio's input trim options ([audioTrimArgs]), or empty for an already trimmed file.
+     *
+     * Only use this with audio that is copied: when one stream is encoded while the looped video is
+     * copied, `-shortest` lets the video run on (FFmpeg 8.0: a 30 min MP3 became a 33.7 min video).
+     * Encode such audio with [audioEncodeCommand] first.
      */
-    fun muxCommand(
+    fun muxCopyCommand(
         loopVideoPath: String,
+        audioPath: String,
+        trimArgs: String,
+        container: OutputContainer,
+        outputPath: String
+    ): String {
+        val movFlags = if (container == OutputContainer.MP4) "-movflags +faststart" else ""
+        return "-y -stream_loop -1 -i \"$loopVideoPath\" $trimArgs -i \"$audioPath\" " +
+            "-map 0:v:0 -map 1:a:0 -c:v copy -c:a copy -shortest $movFlags \"$outputPath\""
+    }
+
+    /**
+     * Encodes the (trimmed) narration to AAC, applying volume and fades and mixing in looped
+     * background music from [bgmPath] when given. The result is muxed with [muxCopyCommand].
+     */
+    fun audioEncodeCommand(
         audioPath: String,
         bgmPath: String?,
         audio: AudioClip,
         bgm: BgmClip?,
-        container: OutputContainer,
         outputPath: String
     ): String {
         val targetDurSec = (audio.trimEndMs - audio.trimStartMs).coerceAtLeast(1000L) / 1000.0
         val trimArgs = audioTrimArgs(audio)
-        val movFlags = if (container == OutputContainer.MP4) "-movflags +faststart" else ""
-
-        if (!needsAudioFx(audio, bgm)) {
-            val audioCodecArg = audioCodecArg(audio, container)
-            return "-y -stream_loop -1 -i \"$loopVideoPath\" $trimArgs -i \"$audioPath\" " +
-                "-map 0:v:0 -map 1:a:0 -c:v copy $audioCodecArg -shortest $movFlags \"$outputPath\""
-        }
 
         val mainChain = mutableListOf<String>()
         if (abs(audio.volume - 1.0f) > 0.05f) {
@@ -294,12 +309,11 @@ internal object FfmpegCommands {
         return if (bgm != null && !bgmPath.isNullOrBlank()) {
             val bgmVol = String.format(Locale.US, "%.2f", bgm.volume)
             // normalize=0 stops amix from halving (-6 dB) the main audiobook voice.
-            val afc = "[1:a]$mainFilter[a1];[2:a]volume=$bgmVol[a2];[a1][a2]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
-            "-y -stream_loop -1 -i \"$loopVideoPath\" $trimArgs -i \"$audioPath\" -stream_loop -1 -i \"$bgmPath\" " +
-                "-filter_complex \"$afc\" -map 0:v:0 -map \"[aout]\" -c:v copy -c:a aac -b:a 128k -shortest $movFlags \"$outputPath\""
+            val afc = "[0:a]$mainFilter[a1];[1:a]volume=$bgmVol[a2];[a1][a2]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
+            "-y $trimArgs -i \"$audioPath\" -stream_loop -1 -i \"$bgmPath\" " +
+                "-filter_complex \"$afc\" -map \"[aout]\" -c:a aac -b:a 128k \"$outputPath\""
         } else {
-            "-y -stream_loop -1 -i \"$loopVideoPath\" $trimArgs -i \"$audioPath\" " +
-                "-map 0:v:0 -map 1:a:0 -c:v copy -af \"$mainFilter\" -c:a aac -b:a 128k -shortest $movFlags \"$outputPath\""
+            "-y $trimArgs -i \"$audioPath\" -map 0:a:0 -af \"$mainFilter\" -c:a aac -b:a 128k \"$outputPath\""
         }
     }
 

@@ -276,6 +276,8 @@ class FastRenderEngine(private val context: Context) {
      * The muxed video is about (loop size x number of loops) + audio, and for a moment it exists twice
      * while it is copied into Movies/SwiftCut. A 10-hour export from a still image is several GB, so
      * check for that room before muxing rather than failing part-way with an FFmpeg disk error.
+     * When the audio is re-encoded, the encoded AAC also sits in the cache during the mux; the
+     * peak (video + 2 x audio) is still below the 2 x (video + audio) checked here.
      */
     private fun checkSpaceForMux(
         loopBytes: Long,
@@ -289,8 +291,7 @@ class FastRenderEngine(private val context: Context) {
         if (loopBytes <= 0L || loopDurationMs <= 1000L) return null
         val targetDurMs = (audio.trimEndMs - audio.trimStartMs).coerceAtLeast(1000L)
         val videoBytes = (loopBytes.toDouble() * targetDurMs / loopDurationMs).toLong()
-        val reencodesAudio = FfmpegCommands.needsAudioFx(audio, bgm) ||
-            FfmpegCommands.audioCodecArg(audio, container) != "-c:a copy"
+        val reencodesAudio = FfmpegCommands.needsAudioReencode(audio, bgm, container)
         val sourceAudioBytes = querySizeBytes(audio.uri)
         val audioBytes = if (!reencodesAudio && sourceAudioBytes > 0L && audio.durationMs > 0L) {
             (sourceAudioBytes.toDouble() * targetDurMs / audio.durationMs).toLong()
@@ -379,19 +380,58 @@ class FastRenderEngine(private val context: Context) {
         onProgress: (String, Int, String) -> Unit
     ): RenderOutcome {
         val targetDurMs = (audio.trimEndMs - audio.trimStartMs).coerceAtLeast(1000L)
-        val cmd = FfmpegCommands.muxCommand(
-            loopVideoPath = loopVideoPath,
-            audioPath = audioPath,
-            bgmPath = bgmPath,
-            audio = audio,
-            bgm = bgm,
-            container = settings.container,
-            outputPath = outputFile.absolutePath
-        )
 
-        val label = if (FfmpegCommands.needsAudioFx(audio, bgm)) "Mixing Audio Studio + Stream-Copy Video..." else "Instant Stream-Copy Muxing..."
-        return runFfmpegAsync(cmd, totalDurationMs = targetDurMs) { pct, spd ->
-            onProgress(label, progressOffset + ((pct * progressSpan) / 100), spd)
+        if (!FfmpegCommands.needsAudioReencode(audio, bgm, settings.container)) {
+            val cmd = FfmpegCommands.muxCopyCommand(
+                loopVideoPath = loopVideoPath,
+                audioPath = audioPath,
+                trimArgs = FfmpegCommands.audioTrimArgs(audio),
+                container = settings.container,
+                outputPath = outputFile.absolutePath
+            )
+            return runFfmpegAsync(cmd, totalDurationMs = targetDurMs) { pct, spd ->
+                onProgress("Instant Stream-Copy Muxing...", progressOffset + ((pct * progressSpan) / 100), spd)
+            }
+        }
+
+        // Encoding the audio in the same command as the endlessly looped, stream-copied video makes
+        // FFmpeg's -shortest overshoot: the video runs on, frozen and silent, after the audio ends
+        // (FFmpeg 8.0: a 30 min MP3 gave a 33.7 min video). So encode the audio to AAC first, then
+        // mux both by stream copy, which ends exactly with the audio.
+        val encodedAudio = File(context.cacheDir, "swiftcut_audio_mix.m4a")
+        try {
+            val encodeSpan = progressSpan * 85 / 100
+            val encodeLabel = if (FfmpegCommands.needsAudioFx(audio, bgm)) "Mixing Audio Studio..." else "Encoding audio to AAC..."
+            val encodeRes = runFfmpegAsync(
+                FfmpegCommands.audioEncodeCommand(
+                    audioPath = audioPath,
+                    bgmPath = bgmPath,
+                    audio = audio,
+                    bgm = bgm,
+                    outputPath = encodedAudio.absolutePath
+                ),
+                totalDurationMs = targetDurMs
+            ) { pct, spd ->
+                onProgress(encodeLabel, progressOffset + ((pct * encodeSpan) / 100), spd)
+            }
+            if (encodeRes !is RenderOutcome.Success) return encodeRes
+
+            val muxCmd = FfmpegCommands.muxCopyCommand(
+                loopVideoPath = loopVideoPath,
+                audioPath = encodedAudio.absolutePath,
+                trimArgs = "",
+                container = settings.container,
+                outputPath = outputFile.absolutePath
+            )
+            return runFfmpegAsync(muxCmd, totalDurationMs = targetDurMs) { pct, spd ->
+                onProgress(
+                    "Stream-Copy Muxing...",
+                    progressOffset + encodeSpan + ((pct * (progressSpan - encodeSpan)) / 100),
+                    spd
+                )
+            }
+        } finally {
+            encodedAudio.delete()
         }
     }
 

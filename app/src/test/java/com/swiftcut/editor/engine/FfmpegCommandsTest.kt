@@ -406,13 +406,20 @@ class FfmpegCommandsTest {
     }
 
     @Test
-    fun muxCommand_streamCopyLoopsVideoAgainstAudio() {
-        val cmd = FfmpegCommands.muxCommand(
+    fun needsAudioReencode_whenEffectsOrContainerNeedIt() {
+        assertFalse(FfmpegCommands.needsAudioReencode(audio("audio/mp4"), null, OutputContainer.MP4))
+        assertTrue(FfmpegCommands.needsAudioReencode(audio("audio/mpeg"), null, OutputContainer.MP4))
+        assertFalse(FfmpegCommands.needsAudioReencode(audio("audio/mpeg"), null, OutputContainer.MKV))
+        assertTrue(FfmpegCommands.needsAudioReencode(audio("audio/mpeg", fadeInSec = 2), null, OutputContainer.MKV))
+        assertTrue(FfmpegCommands.needsAudioReencode(audio("audio/mp4"), BgmClip(uri, "m.mp3"), OutputContainer.MP4))
+    }
+
+    @Test
+    fun muxCopyCommand_streamCopiesBothAndEndsWithTheAudio() {
+        val cmd = FfmpegCommands.muxCopyCommand(
             loopVideoPath = "/c/swiftcut_base_loop.mp4",
             audioPath = "saf:12.m4a",
-            bgmPath = null,
-            audio = audio(),
-            bgm = null,
+            trimArgs = "",
             container = OutputContainer.MP4,
             outputPath = "/c/swiftcut_export_test.mp4"
         )
@@ -427,66 +434,91 @@ class FfmpegCommandsTest {
     }
 
     @Test
-    fun muxCommand_trimGoesBeforeTheAudioInput() {
-        val trimmed = audio(mimeType = "audio/mpeg", durationMs = 60_000L, trimStartMs = 5_000L, trimEndMs = 15_000L)
+    fun muxCopyCommand_trimGoesBeforeTheAudioInput() {
+        val trimmed = audio(durationMs = 60_000L, trimStartMs = 5_000L, trimEndMs = 15_000L)
         val args = ffmpegArgs(
-            FfmpegCommands.muxCommand("/c/loop.mp4", "/c/a.mp3", null, trimmed, null, OutputContainer.MP4, "/c/o.mp4")
+            FfmpegCommands.muxCopyCommand("/c/loop.mp4", "/c/a.m4a", FfmpegCommands.audioTrimArgs(trimmed), OutputContainer.MP4, "/c/o.mp4")
         )
         val audioInputIdx = args.lastIndexOf("-i")
-        assertEquals(listOf("-ss", "5.000", "-t", "10.000", "-i", "/c/a.mp3"), args.subList(audioInputIdx - 4, audioInputIdx + 2))
-        assertEquals("aac", args.valueOf("-c:a"))
-        assertEquals("128k", args.valueOf("-b:a"))
+        assertEquals(listOf("-ss", "5.000", "-t", "10.000", "-i", "/c/a.m4a"), args.subList(audioInputIdx - 4, audioInputIdx + 2))
+        // The looped video itself is never trimmed.
+        assertEquals(listOf("-y", "-stream_loop", "-1", "-i", "/c/loop.mp4"), args.subList(0, 5))
     }
 
     @Test
-    fun muxCommand_mkvSkipsFaststart() {
-        val args = ffmpegArgs(
-            FfmpegCommands.muxCommand("/c/loop.mp4", "/c/a.mp3", null, audio("audio/mpeg"), null, OutputContainer.MKV, "/c/o.mkv")
-        )
+    fun muxCopyCommand_mkvSkipsFaststart() {
+        val args = ffmpegArgs(FfmpegCommands.muxCopyCommand("/c/loop.mp4", "/c/a.mp3", "", OutputContainer.MKV, "/c/o.mkv"))
         assertFalse(args.contains("-movflags"))
         assertEquals("copy", args.valueOf("-c:a"))
+        assertEquals("/c/o.mkv", args.last())
     }
 
     @Test
-    fun muxCommand_volumeAndFadesBecomeAudioFilter() {
+    fun audioEncodeCommand_transcodesTrimmedAudioToAac() {
+        val mp3 = audio(mimeType = "audio/mpeg", durationMs = 60_000L, trimStartMs = 5_000L, trimEndMs = 15_000L)
+        assertEquals(
+            listOf(
+                "-y", "-ss", "5.000", "-t", "10.000", "-i", "saf:9.mp3", "-map", "0:a:0", "-af", "anull",
+                "-c:a", "aac", "-b:a", "128k", "/c/swiftcut_audio_mix.m4a"
+            ),
+            ffmpegArgs(FfmpegCommands.audioEncodeCommand("saf:9.mp3", null, mp3, null, "/c/swiftcut_audio_mix.m4a"))
+        )
+    }
+
+    @Test
+    fun audioEncodeCommand_neverReadsVideo() {
+        val args = ffmpegArgs(FfmpegCommands.audioEncodeCommand("/c/a.mp3", null, audio("audio/mpeg"), null, "/c/mix.m4a"))
+        assertEquals(listOf("/c/a.mp3"), args.valuesOf("-i"))
+        assertFalse(args.contains("-stream_loop"))
+        assertFalse(args.any { it.contains(":v") })
+    }
+
+    @Test
+    fun audioEncodeCommand_volumeAndFadesBecomeAudioFilter() {
         val a = audio(durationMs = 60_000L, volume = 0.5f, fadeInSec = 3, fadeOutSec = 5)
-        val args = ffmpegArgs(FfmpegCommands.muxCommand("/c/loop.mp4", "/c/a.m4a", null, a, null, OutputContainer.MP4, "/c/o.mp4"))
+        val args = ffmpegArgs(FfmpegCommands.audioEncodeCommand("/c/a.m4a", null, a, null, "/c/mix.m4a"))
         assertEquals("volume=0.50,afade=t=in:st=0:d=3,afade=t=out:st=55.00:d=5", args.valueOf("-af"))
-        assertEquals("copy", args.valueOf("-c:v"))
         assertEquals("aac", args.valueOf("-c:a"))
     }
 
     @Test
-    fun muxCommand_fadeOutSkippedWhenAudioTooShort() {
+    fun audioEncodeCommand_fadeOutUsesTrimmedLength() {
+        val a = audio(durationMs = 600_000L, trimStartMs = 60_000L, trimEndMs = 180_000L, fadeOutSec = 4)
+        val args = ffmpegArgs(FfmpegCommands.audioEncodeCommand("/c/a.m4a", null, a, null, "/c/mix.m4a"))
+        assertEquals("afade=t=out:st=116.00:d=4", args.valueOf("-af"))
+    }
+
+    @Test
+    fun audioEncodeCommand_fadeOutSkippedWhenAudioTooShort() {
         val a = audio(durationMs = 5_000L, fadeOutSec = 5)
-        val args = ffmpegArgs(FfmpegCommands.muxCommand("/c/loop.mp4", "/c/a.m4a", null, a, null, OutputContainer.MP4, "/c/o.mp4"))
+        val args = ffmpegArgs(FfmpegCommands.audioEncodeCommand("/c/a.m4a", null, a, null, "/c/mix.m4a"))
         assertEquals("anull", args.valueOf("-af"))
     }
 
     @Test
-    fun muxCommand_backgroundMusicIsLoopedAndMixedWithoutHalvingVoice() {
+    fun audioEncodeCommand_backgroundMusicIsLoopedAndMixedWithoutHalvingVoice() {
         val bgm = BgmClip(uri, "music.mp3", volume = 0.15f)
         val args = ffmpegArgs(
-            FfmpegCommands.muxCommand("/c/loop.mp4", "/c/a.m4a", "/c/swiftcut_bgm_buf.mp3", audio(), bgm, OutputContainer.MP4, "/c/o.mp4")
+            FfmpegCommands.audioEncodeCommand("/c/a.m4a", "/c/swiftcut_bgm_buf.mp3", audio(volume = 0.8f), bgm, "/c/mix.m4a")
         )
-        assertEquals(listOf("/c/loop.mp4", "/c/a.m4a", "/c/swiftcut_bgm_buf.mp3"), args.valuesOf("-i"))
+        assertEquals(listOf("/c/a.m4a", "/c/swiftcut_bgm_buf.mp3"), args.valuesOf("-i"))
         val bgmIdx = args.indexOf("/c/swiftcut_bgm_buf.mp3")
         assertEquals(listOf("-stream_loop", "-1", "-i"), args.subList(bgmIdx - 3, bgmIdx))
         val afc = args.valueOf("-filter_complex")!!
         assertEquals(
-            "[1:a]anull[a1];[2:a]volume=0.15[a2];[a1][a2]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]",
+            "[0:a]volume=0.80[a1];[1:a]volume=0.15[a2];[a1][a2]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]",
             afc
         )
         assertGraphWired(afc, "[aout]")
-        assertEquals(listOf("0:v:0", "[aout]"), args.valuesOf("-map"))
+        assertEquals(listOf("[aout]"), args.valuesOf("-map"))
         assertFalse(args.contains("-af"))
     }
 
     @Test
-    fun muxCommand_musicWithoutReadablePathFallsBackToVoiceOnly() {
+    fun audioEncodeCommand_musicWithoutReadablePathFallsBackToVoiceOnly() {
         val bgm = BgmClip(uri, "music.mp3")
-        val args = ffmpegArgs(FfmpegCommands.muxCommand("/c/loop.mp4", "/c/a.m4a", null, audio(), bgm, OutputContainer.MP4, "/c/o.mp4"))
-        assertEquals(2, args.valuesOf("-i").size)
+        val args = ffmpegArgs(FfmpegCommands.audioEncodeCommand("/c/a.m4a", null, audio(), bgm, "/c/mix.m4a"))
+        assertEquals(1, args.valuesOf("-i").size)
         assertEquals("anull", args.valueOf("-af"))
     }
 
