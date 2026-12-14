@@ -31,6 +31,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.swiftcut.editor.BuildConfig
 import com.swiftcut.editor.model.EditorUiState
 import com.swiftcut.editor.model.ExportResolution
 import com.swiftcut.editor.model.OutputContainer
@@ -487,7 +488,7 @@ fun HomeScreen(
                             }
                             Text("SwiftCut", color = TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 20.sp)
                             Text(
-                                "v1.0.05",
+                                "v${BuildConfig.VERSION_NAME}",
                                 color = AccentCyan,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,

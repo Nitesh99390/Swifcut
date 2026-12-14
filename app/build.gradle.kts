@@ -57,6 +57,8 @@ android {
 
     buildFeatures {
         compose = true
+        // Generates BuildConfig.VERSION_NAME so the app shows the real version instead of a hardcoded one
+        buildConfig = true
     }
 
     splits {
