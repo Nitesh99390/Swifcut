@@ -64,6 +64,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
@@ -77,6 +79,7 @@ import com.swiftcut.editor.ui.screens.AnimatedSplashOverlay
 import com.swiftcut.editor.ui.screens.HomeScreen
 import com.swiftcut.editor.ui.screens.templateSummary
 import com.swiftcut.editor.ui.theme.*
+import com.swiftcut.editor.service.ExportController
 import com.swiftcut.editor.viewmodel.EditorViewModel
 import kotlinx.coroutines.delay
 
@@ -93,6 +96,12 @@ class MainActivity : ComponentActivity() {
                 SwiftCutAppRoot()
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // If a phone kept an export's progress notification after the export ended, clear it.
+        ExportController.clearStaleNotification(this)
     }
 }
 
@@ -314,6 +323,19 @@ fun SwiftCutEditorScreen(
             exoPlayer.removeListener(listener)
             exoPlayer.release()
         }
+    }
+
+    // Leaving the app pauses the preview, so audio doesn't keep playing in the background.
+    val activity = context as? ComponentActivity
+    DisposableEffect(activity, exoPlayer) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP && (exoPlayer.playWhenReady || vm.uiState.value.isPlaying)) {
+                exoPlayer.pause()
+                vm.setPlaying(false)
+            }
+        }
+        activity?.lifecycle?.addObserver(observer)
+        onDispose { activity?.lifecycle?.removeObserver(observer) }
     }
 
     // A video project previews the video. Otherwise the player holds every audio part in order,

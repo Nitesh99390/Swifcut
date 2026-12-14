@@ -10,25 +10,30 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.swiftcut.editor.MainActivity
+import com.swiftcut.editor.R
 import com.swiftcut.editor.model.ExportState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Runs exports. The work lives here, not in the editor's ViewModel, so closing the editor or
@@ -43,7 +48,7 @@ class ExportForegroundService : Service() {
         private const val TAG = "SwiftCutExport"
         private const val PROGRESS_CHANNEL_ID = "swiftcut_export_channel"
         private const val RESULT_CHANNEL_ID = "swiftcut_export_result_channel"
-        private const val PROGRESS_NOTIFICATION_ID = 1001
+        internal const val PROGRESS_NOTIFICATION_ID = 1001
         private const val RESULT_NOTIFICATION_ID = 1002
         private const val ACTION_START = "com.swiftcut.editor.action.START_EXPORT"
         private const val ACTION_CANCEL = "com.swiftcut.editor.action.CANCEL_EXPORT"
@@ -58,9 +63,18 @@ class ExportForegroundService : Service() {
 
         private fun cancelIntent(context: Context): Intent =
             Intent(context, ExportForegroundService::class.java).setAction(ACTION_CANCEL)
+
+        /**
+         * Removes a progress notification that no export owns any more. On some phones the last
+         * "Saving… 97%" update stayed on screen long after the export had finished.
+         */
+        internal fun removeProgressNotification(context: Context) {
+            runCatching { context.getSystemService(NotificationManager::class.java)?.cancel(PROGRESS_NOTIFICATION_ID) }
+        }
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var currentJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
@@ -92,22 +106,27 @@ class ExportForegroundService : Service() {
     private fun runTask(task: ExportTask) {
         acquireWakeLock()
         val engine = ExportController.engine(this)
-        val notificationsOpen = AtomicBoolean(true)
-        val lastNotifyMs = AtomicLong(0L)
+        val notifier = ProgressNotifier(task)
 
         val job = serviceScope.launch(start = CoroutineStart.LAZY) {
             var result: ExportState = ExportState.Idle
             try {
                 result = task.work(engine) { running ->
                     ExportController.reportProgress(task, running)
-                    updateProgressNotification(task, running, notificationsOpen, lastNotifyMs)
+                    notifier.offer(running)
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
                 result = ExportState.Error("${task.errorLabel}: ${t.javaClass.simpleName}: ${t.message}")
             } finally {
-                onTaskEnded(task, coroutineContext.job, result, notificationsOpen)
+                notifier.close()
+                if (result !is ExportState.Success) {
+                    // A cancelled or failed export can leave gigabytes of half-made files in the cache.
+                    // Done before the task is marked finished, so a new export can't start meanwhile.
+                    withContext(NonCancellable + Dispatchers.IO) { runCatching { engine.discardTempFiles() } }
+                }
+                onTaskEnded(task, coroutineContext.job, result)
             }
         }
         currentJob = job
@@ -116,13 +135,17 @@ class ExportForegroundService : Service() {
     }
 
     /** Runs on the main thread when a task's coroutine ends for any reason. */
-    private fun onTaskEnded(task: ExportTask, job: Job, result: ExportState, notificationsOpen: AtomicBoolean) {
-        synchronized(notificationsOpen) { notificationsOpen.set(false) }
+    private fun onTaskEnded(task: ExportTask, job: Job, result: ExportState) {
         val shown = ExportController.finish(task, job, result)
-        if (currentJob !== job) return // The service already stopped this task (timeout or destroy).
+        if (currentJob !== job) {
+            // The service already stopped this task (timeout or destroy); still make sure its
+            // progress notification is gone.
+            removeProgressNotification(this)
+            return
+        }
         currentJob = null
-        if (shown) postResultNotification(result)
         stopForegroundAndSelf()
+        if (shown) postResultNotification(result)
     }
 
     /**
@@ -140,6 +163,8 @@ class ExportForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
+        removeProgressNotification(this)
         currentJob?.let { job ->
             currentJob = null
             ExportController.fail("Android stopped the export before it finished. Please try again.")
@@ -174,21 +199,41 @@ class ExportForegroundService : Service() {
         }
     }
 
-    private fun updateProgressNotification(
-        task: ExportTask,
-        running: ExportState.Running,
-        notificationsOpen: AtomicBoolean,
-        lastNotifyMs: AtomicLong
-    ) {
-        val now = SystemClock.elapsedRealtime()
-        val last = lastNotifyMs.get()
-        val isFinalStage = running.progressPercent >= 97
-        if (!isFinalStage && now - last < NOTIFY_INTERVAL_MS) return
-        if (!lastNotifyMs.compareAndSet(last, now)) return
-        // Progress arrives on FFmpeg's threads. The lock stops a late update from re-posting the
-        // ongoing notification after the task has ended and the service removed it.
-        synchronized(notificationsOpen) {
-            if (!notificationsOpen.get() || !ExportController.isActive(task)) return
+    /**
+     * Posts a task's progress to its notification. Progress arrives on FFmpeg's and IO threads; all
+     * posting happens on the main thread, the same thread that ends the task, so no update can
+     * land after the task ended and the notification was removed. Only the newest update is kept,
+     * and at most one is posted every [NOTIFY_INTERVAL_MS] (Android drops apps that post faster).
+     */
+    private inner class ProgressNotifier(private val task: ExportTask) {
+        private val latest = AtomicReference<ExportState.Running?>(null)
+        private val scheduled = AtomicBoolean(false)
+        private val flushRunnable = Runnable { flush() }
+        private var open = true
+        private var lastPostMs = 0L
+
+        /** Any thread. */
+        fun offer(running: ExportState.Running) {
+            latest.set(running)
+            if (scheduled.compareAndSet(false, true)) mainHandler.post(flushRunnable)
+        }
+
+        /** Main thread, when the task ends. Nothing is posted after this. */
+        fun close() {
+            open = false
+            mainHandler.removeCallbacks(flushRunnable)
+        }
+
+        private fun flush() {
+            scheduled.set(false)
+            if (!open || !ExportController.isActive(task)) return
+            val running = latest.get() ?: return
+            val wait = NOTIFY_INTERVAL_MS - (SystemClock.elapsedRealtime() - lastPostMs)
+            if (wait > 0) {
+                if (scheduled.compareAndSet(false, true)) mainHandler.postDelayed(flushRunnable, wait)
+                return
+            }
+            lastPostMs = SystemClock.elapsedRealtime()
             runCatching {
                 notificationManager()?.notify(
                     PROGRESS_NOTIFICATION_ID,
@@ -203,8 +248,10 @@ class ExportForegroundService : Service() {
         return NotificationCompat.Builder(this, PROGRESS_CHANNEL_ID)
             .setContentTitle(summary.ifBlank { "SwiftCut Fast Export" })
             .setContentText("$stage ($clamped%)")
-            .setSmallIcon(android.R.drawable.stat_sys_upload)
+            .setSmallIcon(R.drawable.ic_stat_swiftcut)
             .setProgress(100, clamped, clamped <= 0)
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setShowWhen(false)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
@@ -218,7 +265,7 @@ class ExportForegroundService : Service() {
     private fun postResultNotification(result: ExportState) {
         if (isAppInForeground()) return
         val (title, text, icon) = when (result) {
-            is ExportState.Success -> Triple("Export finished", result.outputPath, android.R.drawable.stat_sys_upload_done)
+            is ExportState.Success -> Triple("Video saved", result.outputPath, R.drawable.ic_stat_swiftcut)
             is ExportState.Error -> Triple("Export failed", result.message, android.R.drawable.stat_notify_error)
             else -> return
         }
@@ -257,6 +304,9 @@ class ExportForegroundService : Service() {
     private fun stopForegroundAndSelf() {
         releaseWakeLock()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        // stopForeground alone is not enough on every phone: cancel the notification by id too,
+        // and also when the service was never in the foreground (startForeground failed).
+        removeProgressNotification(this)
         stopSelf()
     }
 

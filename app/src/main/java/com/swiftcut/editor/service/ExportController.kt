@@ -112,6 +112,15 @@ object ExportController {
         }
     }
 
+    /**
+     * Removes the export progress notification if no export is running or starting. Called when
+     * SwiftCut comes to the screen, so a notification that a phone failed to remove goes away.
+     */
+    fun clearStaleNotification(context: Context) {
+        val idle = synchronized(lock) { activeTask == null && pendingTask == null && runningJob?.isActive != true }
+        if (idle) ExportForegroundService.removeProgressNotification(context.applicationContext)
+    }
+
     /** Called by the service when [task]'s coroutine has ended. Returns true if [result] is now on screen. */
     internal fun finish(task: ExportTask, job: Job, result: ExportState): Boolean {
         synchronized(lock) {

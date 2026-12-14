@@ -177,7 +177,10 @@ class FastRenderEngine(private val context: Context) {
         }
 
         onProgress("Saving to Movies/SwiftCut...", 97, "")
-        val saved = saveToMediaStore(tempOutputFile, fileName, settings.container)
+        // A 10-hour video is several GB, so the copy takes a while: move from 97 to 99 % as it goes.
+        val saved = saveToMediaStore(tempOutputFile, fileName, settings.container) { fraction ->
+            onProgress("Saving to Movies/SwiftCut...", 97 + (fraction * 2.99f).toInt(), "")
+        }
         tempOutputFile.delete()
 
         if (saved == null) {
@@ -980,7 +983,32 @@ class FastRenderEngine(private val context: Context) {
         }
     }
 
-    private fun saveToMediaStore(sourceFile: File, fileName: String, container: OutputContainer): Pair<String, Uri?>? {
+    /** Copies [input] to [out], reporting the share copied (0..1) at most about every 1 %. */
+    private fun copyWithProgress(input: java.io.InputStream, out: java.io.OutputStream, totalBytes: Long, onFraction: (Float) -> Unit) {
+        val buffer = ByteArray(1024 * 256)
+        var copied = 0L
+        var lastReported = -1
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) break
+            out.write(buffer, 0, n)
+            copied += n
+            if (totalBytes > 0L) {
+                val pct = ((copied * 100) / totalBytes).toInt()
+                if (pct != lastReported) {
+                    lastReported = pct
+                    onFraction((copied.toFloat() / totalBytes).coerceIn(0f, 1f))
+                }
+            }
+        }
+    }
+
+    private fun saveToMediaStore(
+        sourceFile: File,
+        fileName: String,
+        container: OutputContainer,
+        onFraction: (Float) -> Unit = {}
+    ): Pair<String, Uri?>? {
         val mimeType = if (container == OutputContainer.MKV) "video/x-matroska" else "video/mp4"
         var pendingUri: Uri? = null
         var legacyDest: File? = null
@@ -996,7 +1024,7 @@ class FastRenderEngine(private val context: Context) {
                 val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
                 pendingUri = uri
                 resolver.openOutputStream(uri)?.use { out ->
-                    FileInputStream(sourceFile).use { input -> input.copyTo(out, bufferSize = 1024 * 256) }
+                    FileInputStream(sourceFile).use { input -> copyWithProgress(input, out, sourceFile.length(), onFraction) }
                 } ?: throw java.io.IOException("Could not open $uri for writing")
                 values.clear()
                 values.put(MediaStore.Video.Media.IS_PENDING, 0)
@@ -1007,7 +1035,9 @@ class FastRenderEngine(private val context: Context) {
                 val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "SwiftCut").apply { mkdirs() }
                 val dest = File(dir, fileName)
                 legacyDest = dest
-                sourceFile.copyTo(dest, overwrite = true)
+                FileInputStream(sourceFile).use { input ->
+                    FileOutputStream(dest).use { out -> copyWithProgress(input, out, sourceFile.length(), onFraction) }
+                }
                 legacyDest = null
                 Pair(dest.absolutePath, Uri.fromFile(dest))
             }
@@ -1049,6 +1079,21 @@ class FastRenderEngine(private val context: Context) {
         } catch (_: Exception) {
             pendingUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
             null
+        }
+    }
+
+    /**
+     * Deletes the temp files of an export that was cancelled or failed. Still-frame renders
+     * (`swiftcut_thumb_*`, `swiftcut_tst_*`) can run at the same time, so their files are kept.
+     */
+    fun discardTempFiles() {
+        runCatching {
+            context.cacheDir.listFiles()?.forEach { file ->
+                val name = file.name
+                if (name.startsWith("swiftcut_") && !name.startsWith("swiftcut_thumb_") && !name.startsWith("swiftcut_tst_")) {
+                    file.delete()
+                }
+            }
         }
     }
 
