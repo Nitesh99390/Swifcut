@@ -166,7 +166,9 @@ sealed class ExportState {
         val stage: String,
         val progressPercent: Int,
         val speedLabel: String = "",
-        val batchSummary: String = ""
+        val batchSummary: String = "",
+        /** Wall-clock start of the whole export, for "Time spent". 0 when unknown. */
+        val startedAtMs: Long = 0L
     ) : ExportState()
     data class Success(
         val outputPath: String,

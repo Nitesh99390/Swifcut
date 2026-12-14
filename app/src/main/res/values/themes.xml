@@ -1,6 +1,8 @@
 <resources>
     <style name="Theme.SwiftCut" parent="android:Theme.Material.NoActionBar">
-        <item name="android:statusBarColor">#FF0A0A0D</item>
-        <item name="android:navigationBarColor">#FF0A0A0D</item>
+        <!-- Night, so the window behind the first Compose frame matches the app. -->
+        <item name="android:windowBackground">@color/night</item>
+        <item name="android:statusBarColor">@color/night</item>
+        <item name="android:navigationBarColor">@color/night</item>
     </style>
 </resources>
