@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Intent
 import android.os.Build
 import coil.ImageLoader
+import com.swiftcut.editor.service.ExportForegroundService
 import coil.ImageLoaderFactory
 import coil.decode.GifDecoder
 import coil.decode.ImageDecoderDecoder
@@ -19,6 +20,9 @@ class SwiftCutApp : Application(), ImageLoaderFactory {
         val procName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) getProcessName() else ""
         if (!procName.endsWith(":crash_reporter")) {
             installGlobalCrashHandler()
+            // A fresh process has no export running, so any progress notification still showing
+            // was left behind by an earlier process (killed, crashed, or updated mid-export).
+            ExportForegroundService.removeProgressNotification(this)
         }
     }
 
