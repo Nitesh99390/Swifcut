@@ -10,11 +10,14 @@ import android.os.Build
 import android.os.Environment
 import android.os.StatFs
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import com.antonkarpenko.ffmpegkit.FFmpegKit
 import com.antonkarpenko.ffmpegkit.FFmpegKitConfig
+import com.antonkarpenko.ffmpegkit.FFprobeKit
 import com.antonkarpenko.ffmpegkit.ReturnCode
 import com.swiftcut.editor.model.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -25,6 +28,16 @@ import kotlin.coroutines.resume
 import kotlin.math.abs
 
 class FastRenderEngine(private val context: Context) {
+
+    private companion object {
+        const val MB = 1024L * 1024L
+        /** Headroom kept free on top of every size estimate. */
+        const val SPACE_MARGIN_BYTES = 100L * MB
+        /** AAC at 128 kbps, the bitrate every re-encode in this file uses. */
+        const val AAC_128K_BYTES_PER_SEC = 16_000L
+        /** 320 kbps: a safe upper bound when a provider doesn't report an audio file's size. */
+        const val UNKNOWN_AUDIO_BYTES_PER_SEC = 40_000L
+    }
 
     private val defaultLatinFontPath: String?
     private val defaultDevanagariFontPath: String?
@@ -263,6 +276,8 @@ class FastRenderEngine(private val context: Context) {
 
         val res = muxVideoWithAudioStudio(
             loopVideoPath = baseClip.absolutePath,
+            loopBytes = baseClip.length(),
+            loopDurationMs = baseDurSec * 1000L,
             audio = audio,
             bgm = bgm,
             settings = settings,
@@ -339,6 +354,10 @@ class FastRenderEngine(private val context: Context) {
 
         val res = muxVideoWithAudioStudio(
             loopVideoPath = loopSourcePath,
+            loopBytes = tempPreparedLoop?.length() ?: querySizeBytes(visual.uri),
+            // The baked loop is a local file, so read its real length. The original can't be probed
+            // here: its saf: URL can only be opened once, by the mux itself.
+            loopDurationMs = tempPreparedLoop?.let { probeDurationMs(it.absolutePath) } ?: visual.durationMs,
             audio = audio,
             bgm = bgm,
             settings = settings,
@@ -352,8 +371,40 @@ class FastRenderEngine(private val context: Context) {
         return res
     }
 
+    /**
+     * The muxed video is about (loop size x number of loops) + audio, and for a moment it exists twice
+     * while it is copied into Movies/SwiftCut. A 10-hour export from a still image is several GB, so
+     * check for that room before muxing rather than failing part-way with an FFmpeg disk error.
+     */
+    private fun checkSpaceForMux(
+        loopBytes: Long,
+        loopDurationMs: Long,
+        audio: AudioClip,
+        bgm: BgmClip?,
+        container: OutputContainer
+    ): RenderOutcome.Failure? {
+        // 1000 ms is the editor's fallback when a video's length couldn't be read; estimating from it
+        // would wildly overstate the size, so skip the check rather than block a working export.
+        if (loopBytes <= 0L || loopDurationMs <= 1000L) return null
+        val targetDurMs = (audio.trimEndMs - audio.trimStartMs).coerceAtLeast(1000L)
+        val videoBytes = (loopBytes.toDouble() * targetDurMs / loopDurationMs).toLong()
+        val reencodesAudio = needsAudioFx(audio, bgm) || resolveAudioCodecArg(audio, container) != "-c:a copy"
+        val sourceAudioBytes = querySizeBytes(audio.uri)
+        val audioBytes = if (!reencodesAudio && sourceAudioBytes > 0L && audio.durationMs > 0L) {
+            (sourceAudioBytes.toDouble() * targetDurMs / audio.durationMs).toLong()
+        } else {
+            (targetDurMs / 1000L) * AAC_128K_BYTES_PER_SEC
+        }
+        return checkFreeSpace(2 * (videoBytes + audioBytes) + SPACE_MARGIN_BYTES, "save this video")
+    }
+
+    private fun needsAudioFx(audio: AudioClip, bgm: BgmClip?): Boolean =
+        bgm != null || abs(audio.volume - 1.0f) > 0.05f || audio.fadeInSec > 0 || audio.fadeOutSec > 0
+
     private suspend fun muxVideoWithAudioStudio(
         loopVideoPath: String,
+        loopBytes: Long,
+        loopDurationMs: Long,
         audio: AudioClip,
         bgm: BgmClip?,
         settings: ExportSettings,
@@ -362,6 +413,8 @@ class FastRenderEngine(private val context: Context) {
         progressSpan: Int,
         onProgress: (String, Int, String) -> Unit
     ): RenderOutcome {
+        checkSpaceForMux(loopBytes, loopDurationMs, audio, bgm, settings.container)?.let { return it }
+
         val safAudio = resolveDirectSafPath(audio.uri)
             ?: return RenderOutcome.Failure("Could not access audio file.")
 
@@ -430,7 +483,7 @@ class FastRenderEngine(private val context: Context) {
         val targetDurSec = targetDurMs / 1000.0
         val trimArgs = buildAudioTrimArgs(audio)
         val movFlags = if (settings.container == OutputContainer.MP4) "-movflags +faststart" else ""
-        val needsAudioFx = bgm != null || abs(audio.volume - 1.0f) > 0.05f || audio.fadeInSec > 0 || audio.fadeOutSec > 0
+        val needsAudioFx = needsAudioFx(audio, bgm)
 
         val cmd = if (!needsAudioFx) {
             val audioCodecArg = resolveAudioCodecArg(audio, settings.container)
@@ -486,7 +539,10 @@ class FastRenderEngine(private val context: Context) {
             val audioInput = resolveDirectSafPath(audio.uri)
                 ?: return RenderOutcome.Failure("Could not access audio file.")
             val audioCodecArg = resolveAudioCodecArg(audio, settings.container)
-            "-y -ss $startSec -t $durSec -i \"$videoInput\" -i \"$audioInput\" " +
+            // With an audio track loaded, the editor's trim handles trim the audio (see
+            // EditorViewModel.updateTrimRange), so that trim has to be applied here too.
+            val audioTrimArgs = buildAudioTrimArgs(audio)
+            "-y -ss $startSec -t $durSec -i \"$videoInput\" $audioTrimArgs -i \"$audioInput\" " +
                 "-map 0:v:0 -map 1:a:0 -c:v copy $audioCodecArg -shortest $movFlags \"${outputFile.absolutePath}\""
         } else {
             "-y -ss $startSec -t $durSec -i \"$videoInput\" -c copy $movFlags \"${outputFile.absolutePath}\""
@@ -539,8 +595,19 @@ class FastRenderEngine(private val context: Context) {
     }
 
     /**
-     * Multi-Chapter Audio Joiner -> Single 10-Hour Video!
-     * FIX: Uses non-`swiftcut_` prefix + `skipCleanup = true` so merged audio is NEVER deleted before muxing!
+     * Multi-Chapter Audio Joiner -> Single 10-Hour Video.
+     *
+     * Chapters are copied to the cache, then joined one of two ways:
+     * - Lossless: when every chapter is AAC in the same container with the same profile, sample rate
+     *   and channels (checked with FFprobe), the concat demuxer stream-copies them.
+     * - Re-encode: otherwise (MP3 + M4A, 44.1 kHz + 48 kHz, mono + stereo...) the concat *filter*
+     *   decodes each chapter with its own decoder, converts all of them to one format and encodes a
+     *   single AAC track. The concat demuxer can't be used here: it decodes every chapter with the
+     *   first chapter's decoder, so FFmpeg "succeeds" while later chapters are dropped or turned to noise.
+     *
+     * Temp files use a `chapters_` prefix so the `swiftcut_` cleanup in [exportProject] (called with
+     * `skipCleanup = true`) never deletes the merged track before it is muxed. They are always removed
+     * when this returns, and leftovers from a run that was killed are removed at the next start.
      */
     suspend fun exportMergedChapters(
         visual: VisualClip?,
@@ -555,73 +622,135 @@ class FastRenderEngine(private val context: Context) {
         if (chapters.isEmpty()) return@withContext RenderOutcome.Failure("Add at least 1 audio chapter.")
 
         cleanupOldCacheFiles()
-        onProgress("Joining ${chapters.size} audio chapters...", 5, "")
-
-        val listFile = File(context.cacheDir, "chapters_concat_list.txt")
-        val tempPaths = mutableListOf<String>()
-        val listContent = StringBuilder()
-
-        chapters.forEachIndexed { idx, ch ->
-            val ext = ch.displayName.substringAfterLast('.', "m4a").take(5)
-            val copied = copyFileToCache(ch.uri, "chapters_part_${idx}.$ext")
-                ?: return@withContext RenderOutcome.Failure("Could not read chapter: ${ch.displayName}")
-            tempPaths.add(copied)
-            listContent.append("file '${copied.replace("'", "'\\''")}'\n")
-        }
-        listFile.writeText(listContent.toString())
+        cleanupChapterCacheFiles()
 
         val totalDurMs = chapters.sumOf { it.durationMs }.coerceAtLeast(1000L)
-        val allAacOrM4a = chapters.all {
-            val m = it.mimeType.lowercase(Locale.US)
-            m.contains("mp4") || m.contains("aac") || m.contains("m4a") || it.displayName.endsWith(".m4a", true)
+
+        // The chapter copies and the merged track sit in the cache together, so check room for both first.
+        val chapterBytes = chapters.sumOf { ch ->
+            querySizeBytes(ch.uri).takeIf { it > 0L } ?: ((ch.durationMs / 1000L) * UNKNOWN_AUDIO_BYTES_PER_SEC)
         }
+        val mergedBytesEstimate = maxOf(chapterBytes, (totalDurMs / 1000L) * AAC_128K_BYTES_PER_SEC)
+        checkFreeSpace(chapterBytes + mergedBytesEstimate + SPACE_MARGIN_BYTES, "join these chapters")
+            ?.let { return@withContext it }
+
+        val listFile = File(context.cacheDir, "chapters_concat_list.txt")
         val mergedAudio = File(context.cacheDir, "chapters_merged_master.m4a")
-        if (mergedAudio.exists()) mergedAudio.delete()
+        val tempPaths = mutableListOf<String>()
 
-        // Use lossless -c copy ONLY when all inputs are AAC/M4A (prevents MP3-in-MP4 issues); otherwise fast AAC concat
-        var concatRes: RenderOutcome = if (allAacOrM4a) {
-            runFfmpegAsync(
-                "-y -f concat -safe 0 -i \"${listFile.absolutePath}\" -c copy \"${mergedAudio.absolutePath}\"",
-                totalDurationMs = totalDurMs
-            ) { pct, spd -> onProgress("Joining chapters (lossless)...", 5 + (pct * 0.25).toInt(), spd) }
-        } else {
-            RenderOutcome.Failure("transcode_needed")
-        }
-
-        if (concatRes !is RenderOutcome.Success) {
-            concatRes = runFfmpegAsync(
-                "-y -f concat -safe 0 -i \"${listFile.absolutePath}\" -c:a aac -b:a 128k \"${mergedAudio.absolutePath}\"",
-                totalDurationMs = totalDurMs
-            ) { pct, spd -> onProgress("Joining chapters (AAC)...", 5 + (pct * 0.25).toInt(), spd) }
-        }
-
-        tempPaths.forEach { runCatching { File(it).delete() } }
-        listFile.delete()
-        if (concatRes !is RenderOutcome.Success) return@withContext concatRes
-
-        val mergedAudioClip = AudioClip(
-            uri = Uri.fromFile(mergedAudio),
-            displayName = "${settings.outputFileName}.m4a",
-            mimeType = "audio/mp4",
-            durationMs = totalDurMs,
-            trimStartMs = 0L,
-            trimEndMs = totalDurMs
-        )
-
-        val finalRes = exportProject(
-            visual = visual,
-            audio = mergedAudioClip,
-            bgm = bgm,
-            stickers = stickers,
-            textLayers = textLayers,
-            settings = settings,
-            skipCleanup = true,
-            onProgress = { stage, pct, spd ->
-                onProgress(stage, 30 + (pct * 0.70).toInt(), spd)
+        try {
+            chapters.forEachIndexed { idx, ch ->
+                ensureActive()
+                onProgress("Reading chapter ${idx + 1} / ${chapters.size}...", 1 + (idx * 8) / chapters.size, "")
+                val ext = ch.displayName.substringAfterLast('.', "m4a")
+                    .filter { it.isLetterOrDigit() }.take(5).ifBlank { "m4a" }
+                val copied = copyFileToCache(ch.uri, "chapters_part_${idx}.$ext")
+                    ?: return@withContext RenderOutcome.Failure("Could not read chapter: ${ch.displayName}")
+                tempPaths.add(copied)
             }
-        )
-        mergedAudio.delete()
-        finalRes
+
+            ensureActive()
+            onProgress("Checking chapter formats...", 9, "")
+            var concatRes: RenderOutcome = RenderOutcome.Failure("Chapters need re-encoding.")
+            if (canJoinWithoutReencode(tempPaths)) {
+                listFile.writeText(tempPaths.joinToString("") { "file '${it.replace("'", "'\\''")}'\n" })
+                concatRes = runFfmpegAsync(
+                    "-y -f concat -safe 0 -i \"${listFile.absolutePath}\" -map 0:a:0 -c:a copy \"${mergedAudio.absolutePath}\"",
+                    totalDurationMs = totalDurMs
+                ) { pct, spd -> onProgress("Joining chapters (lossless)...", 10 + (pct * 0.20).toInt(), spd) }
+            }
+            if (concatRes is RenderOutcome.Cancelled) return@withContext concatRes
+
+            if (concatRes !is RenderOutcome.Success) {
+                concatRes = runFfmpegAsync(
+                    buildChapterConcatFilterCommand(tempPaths, mergedAudio),
+                    totalDurationMs = totalDurMs
+                ) { pct, spd -> onProgress("Joining chapters (AAC)...", 10 + (pct * 0.20).toInt(), spd) }
+            }
+
+            // Free the chapter copies before the long export starts.
+            tempPaths.forEach { runCatching { File(it).delete() } }
+            listFile.delete()
+            if (concatRes !is RenderOutcome.Success) return@withContext concatRes
+            if (!mergedAudio.exists() || mergedAudio.length() == 0L) {
+                return@withContext RenderOutcome.Failure("Joining chapters produced an empty audio file.")
+            }
+
+            // Use the real length of the joined track; per-chapter durations can be missing or rounded.
+            val mergedDurMs = probeDurationMs(mergedAudio.absolutePath) ?: totalDurMs
+            val mergedAudioClip = AudioClip(
+                uri = Uri.fromFile(mergedAudio),
+                displayName = "${settings.outputFileName}.m4a",
+                mimeType = "audio/mp4",
+                durationMs = mergedDurMs,
+                trimStartMs = 0L,
+                trimEndMs = mergedDurMs
+            )
+
+            exportProject(
+                visual = visual,
+                audio = mergedAudioClip,
+                bgm = bgm,
+                stickers = stickers,
+                textLayers = textLayers,
+                settings = settings,
+                skipCleanup = true,
+                onProgress = { stage, pct, spd ->
+                    onProgress(stage, 30 + (pct * 0.70).toInt(), spd)
+                }
+            )
+        } finally {
+            tempPaths.forEach { runCatching { File(it).delete() } }
+            listFile.delete()
+            mergedAudio.delete()
+        }
+    }
+
+    /**
+     * True only when every file is AAC in the same container with the same profile, sample rate and
+     * channels. Anything else must be re-encoded: stream-copying mismatched AAC "succeeds" but the
+     * later chapters play at the wrong speed or as noise.
+     */
+    private fun canJoinWithoutReencode(paths: List<String>): Boolean {
+        var firstSignature: String? = null
+        for (path in paths) {
+            val info = runCatching { FFprobeKit.getMediaInformation(path)?.mediaInformation }.getOrNull()
+                ?: return false
+            val audio = info.streams?.firstOrNull { it.type == "audio" } ?: return false
+            if (!audio.codec.equals("aac", ignoreCase = true)) return false
+            val signature = listOf(
+                info.format,
+                audio.getStringProperty("profile"),
+                audio.sampleRate,
+                audio.channelLayout,
+                audio.getNumberProperty("channels")
+            ).joinToString("|")
+            if (firstSignature == null) firstSignature = signature
+            else if (signature != firstSignature) return false
+        }
+        return true
+    }
+
+    /**
+     * Joins chapters with the concat filter. Each chapter's first audio stream (cover art is ignored)
+     * is converted to 44.1 kHz stereo before joining, so mixed formats and sample rates work.
+     */
+    private fun buildChapterConcatFilterCommand(paths: List<String>, output: File): String {
+        val inputs = paths.joinToString(" ") { "-i \"$it\"" }
+        val fc = StringBuilder()
+        paths.indices.forEach { i ->
+            fc.append("[$i:a:0]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[c$i];")
+        }
+        paths.indices.forEach { i -> fc.append("[c$i]") }
+        fc.append("concat=n=${paths.size}:v=0:a=1[aout]")
+        return "-y $inputs -filter_complex \"$fc\" -map \"[aout]\" -c:a aac -b:a 128k \"${output.absolutePath}\""
+    }
+
+    private fun probeDurationMs(path: String): Long? {
+        val seconds = runCatching {
+            FFprobeKit.getMediaInformation(path)?.mediaInformation?.duration?.toDoubleOrNull()
+        }.getOrNull() ?: return null
+        return (seconds * 1000.0).toLong().takeIf { it > 0L }
     }
 
     private fun prepareStickersToCache(stickers: List<StickerOverlay>, prefix: String): List<Pair<StickerOverlay, String>> {
@@ -723,6 +852,8 @@ class FastRenderEngine(private val context: Context) {
 
     private fun saveToMediaStore(sourceFile: File, fileName: String, container: OutputContainer): Pair<String, Uri?>? {
         val mimeType = if (container == OutputContainer.MKV) "video/x-matroska" else "video/mp4"
+        var pendingUri: Uri? = null
+        var legacyDest: File? = null
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val values = ContentValues().apply {
@@ -733,23 +864,33 @@ class FastRenderEngine(private val context: Context) {
                 }
                 val resolver = context.contentResolver
                 val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+                pendingUri = uri
                 resolver.openOutputStream(uri)?.use { out ->
                     FileInputStream(sourceFile).use { input -> input.copyTo(out, bufferSize = 1024 * 256) }
-                } ?: return null
+                } ?: throw java.io.IOException("Could not open $uri for writing")
                 values.clear()
                 values.put(MediaStore.Video.Media.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
+                pendingUri = null
                 Pair("Movies/SwiftCut/$fileName", uri)
             } else {
                 val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "SwiftCut").apply { mkdirs() }
                 val dest = File(dir, fileName)
+                legacyDest = dest
                 sourceFile.copyTo(dest, overwrite = true)
+                legacyDest = null
                 Pair(dest.absolutePath, Uri.fromFile(dest))
             }
-        } catch (_: Exception) { null }
+        } catch (_: Exception) {
+            // Don't leave a half-written, hidden "pending" video behind in Movies/SwiftCut.
+            pendingUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+            legacyDest?.let { runCatching { it.delete() } }
+            null
+        }
     }
 
     private fun saveImageToMediaStore(sourceFile: File, fileName: String): Pair<String, Uri?>? {
+        var pendingUri: Uri? = null
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val values = ContentValues().apply {
@@ -760,12 +901,14 @@ class FastRenderEngine(private val context: Context) {
                 }
                 val resolver = context.contentResolver
                 val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+                pendingUri = uri
                 resolver.openOutputStream(uri)?.use { out ->
                     FileInputStream(sourceFile).use { input -> input.copyTo(out) }
-                } ?: return null
+                } ?: throw java.io.IOException("Could not open $uri for writing")
                 values.clear()
                 values.put(MediaStore.Images.Media.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
+                pendingUri = null
                 Pair("Pictures/SwiftCut/$fileName", uri)
             } else {
                 val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "SwiftCut").apply { mkdirs() }
@@ -773,7 +916,10 @@ class FastRenderEngine(private val context: Context) {
                 sourceFile.copyTo(dest, overwrite = true)
                 Pair(dest.absolutePath, Uri.fromFile(dest))
             }
-        } catch (_: Exception) { null }
+        } catch (_: Exception) {
+            pendingUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+            null
+        }
     }
 
     private fun cleanupOldCacheFiles() {
@@ -784,11 +930,52 @@ class FastRenderEngine(private val context: Context) {
         }
     }
 
-    private fun getAvailableCacheMb(): Long {
+    /** Removes Chapter Joiner temp files left behind when the app was killed mid-join. */
+    private fun cleanupChapterCacheFiles() {
+        runCatching {
+            context.cacheDir.listFiles()?.forEach { file ->
+                if (file.name.startsWith("chapters_")) file.delete()
+            }
+        }
+    }
+
+    private fun getAvailableCacheBytes(): Long {
         return try {
-            val stat = StatFs(context.cacheDir.absolutePath)
-            stat.availableBytes / (1024L * 1024L)
+            StatFs(context.cacheDir.absolutePath).availableBytes
         } catch (_: Exception) { -1L }
+    }
+
+    private fun getAvailableCacheMb(): Long {
+        val bytes = getAvailableCacheBytes()
+        return if (bytes < 0L) -1L else bytes / MB
+    }
+
+    /** Returns a Failure with a readable message when there is less free storage than [requiredBytes]. */
+    private fun checkFreeSpace(requiredBytes: Long, action: String): RenderOutcome.Failure? {
+        val freeBytes = getAvailableCacheBytes()
+        if (freeBytes < 0L || freeBytes >= requiredBytes) return null
+        return RenderOutcome.Failure(
+            "Not enough storage to $action: needs about ${formatSize(requiredBytes)}, " +
+                "only ${formatSize(freeBytes)} free. Free up space and retry."
+        )
+    }
+
+    private fun formatSize(bytes: Long): String {
+        return if (bytes >= 1024L * MB) String.format(Locale.US, "%.1f GB", bytes / (1024.0 * MB))
+        else "${bytes / MB} MB"
+    }
+
+    /** Size of the file behind [uri] in bytes, or -1 when the provider doesn't say. */
+    private fun querySizeBytes(uri: Uri): Long {
+        if (uri.scheme == "file") {
+            return uri.path?.let { File(it) }?.takeIf { it.exists() }?.length() ?: -1L
+        }
+        return runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (idx >= 0 && cursor.moveToFirst() && !cursor.isNull(idx)) cursor.getLong(idx) else -1L
+            } ?: -1L
+        }.getOrDefault(-1L)
     }
 
     private fun buildDrawtextFilter(textOverlay: TextOverlay, targetHeight: Int, index: Int): String? {
@@ -839,14 +1026,24 @@ class FastRenderEngine(private val context: Context) {
         } catch (_: Exception) { null }
     }
 
+    /**
+     * Copies [uri] into the cache. Returns null (and leaves no partial file) when the source can't be
+     * opened or the copy fails, e.g. on a full disk, so callers never get a path to a missing,
+     * truncated or stale file.
+     */
     private fun copyFileToCache(uri: Uri, targetName: String): String? {
+        val out = File(context.cacheDir, targetName)
         return try {
-            val out = File(context.cacheDir, targetName)
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                out.outputStream().use { input.copyTo(it, bufferSize = 1024 * 256) }
+            val input = context.contentResolver.openInputStream(uri) ?: run {
+                out.delete()
+                return null
             }
+            input.use { src -> out.outputStream().use { src.copyTo(it, bufferSize = 1024 * 256) } }
             out.absolutePath
-        } catch (_: Exception) { null }
+        } catch (_: Exception) {
+            out.delete()
+            null
+        }
     }
 
     private fun escapeDrawtext(text: String): String {
