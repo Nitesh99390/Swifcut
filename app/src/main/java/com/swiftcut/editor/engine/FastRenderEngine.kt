@@ -65,6 +65,10 @@ class FastRenderEngine(private val context: Context) {
         textLayers: List<TextOverlay>,
         settings: ExportSettings,
         skipCleanup: Boolean = false,
+        /** Every picture with its place on the timeline. More than one turns on the picture show. */
+        pictures: List<TimeSpan<VisualClip>> = emptyList(),
+        /** Every audio part in play order. More than one are joined into one track first. */
+        audioParts: List<AudioClip> = emptyList(),
         onProgress: (stage: String, percent: Int, speed: String) -> Unit
     ): RenderOutcome = withContext(Dispatchers.IO) {
         if (visual == null) {
@@ -77,6 +81,39 @@ class FastRenderEngine(private val context: Context) {
             return@withContext RenderOutcome.Failure("Low storage: only ${freeMb}MB free. Free up space and retry.")
         }
 
+        if (audioParts.size > 1) {
+            val joinedFile = File(context.cacheDir, "swiftcut_parts_joined.mka")
+            try {
+                val joined = joinAudioParts(audioParts, joinedFile) { stage, pct, spd ->
+                    onProgress(stage, (pct * 15) / 100, spd)
+                }
+                if (joined !is AudioJoin.Done) return@withContext (joined as AudioJoin.Stopped).outcome
+                val first = audioParts.first()
+                val joinedClip = first.copy(
+                    uri = Uri.fromFile(joinedFile),
+                    displayName = "${settings.outputFileName}.mka",
+                    mimeType = joined.mimeType,
+                    durationMs = joined.durationMs,
+                    trimStartMs = 0L,
+                    trimEndMs = joined.durationMs
+                )
+                return@withContext exportProject(
+                    visual = visual,
+                    audio = joinedClip,
+                    bgm = bgm,
+                    stickers = stickers,
+                    textLayers = textLayers,
+                    settings = settings,
+                    skipCleanup = true,
+                    pictures = pictures,
+                    audioParts = emptyList(),
+                    onProgress = { stage, pct, spd -> onProgress(stage, 15 + (pct * 85) / 100, spd) }
+                )
+            } finally {
+                joinedFile.delete()
+            }
+        }
+
         val startTime = System.currentTimeMillis()
         val safeName = FfmpegCommands.sanitizeFileName(
             settings.outputFileName.ifBlank { "SwiftCut_${System.currentTimeMillis()}" }
@@ -86,8 +123,20 @@ class FastRenderEngine(private val context: Context) {
         val tempOutputFile = File(context.cacheDir, "swiftcut_export_$fileName")
         if (tempOutputFile.exists()) tempOutputFile.delete()
 
+        val shownPictures = pictures.filter { it.lengthMs > 0L }
         val renderResult = when (visual.type) {
-            VisualType.STATIC_IMAGE -> exportStaticImageWithBaseLoop(
+            VisualType.STATIC_IMAGE -> if (shownPictures.size > 1) {
+                exportPictureShow(
+                    pictures = shownPictures,
+                    audio = audio,
+                    bgm = bgm,
+                    stickers = stickers,
+                    textLayers = textLayers,
+                    settings = settings,
+                    outputFile = tempOutputFile,
+                    onProgress = onProgress
+                )
+            } else exportStaticImageWithBaseLoop(
                 visual = visual,
                 audio = audio,
                 bgm = bgm,
@@ -211,6 +260,193 @@ class FastRenderEngine(private val context: Context) {
         return res
     }
 
+    /**
+     * Several pictures, each on screen for its own time. Every picture is encoded once, as a short
+     * clip with the same settings as the single-picture base loop, and stretched to a longer block by
+     * stream copy. The concat demuxer then lays the blocks end to end (cutting the last block of each
+     * picture with `outpoint`) and the result is muxed with the audio, all without re-encoding video.
+     * A 10-hour show is about 120 list entries for still pictures.
+     */
+    private suspend fun exportPictureShow(
+        pictures: List<TimeSpan<VisualClip>>,
+        audio: AudioClip?,
+        bgm: BgmClip?,
+        stickers: List<StickerOverlay>,
+        textLayers: List<TextOverlay>,
+        settings: ExportSettings,
+        outputFile: File,
+        onProgress: (String, Int, String) -> Unit
+    ): RenderOutcome {
+        if (audio == null) {
+            return RenderOutcome.Failure("Add an audio track to make a video from pictures.")
+        }
+
+        // Same frame rate as the single-picture base loop; still pictures get a longer base clip
+        // so a 10-hour show needs fewer list entries.
+        val loopTiming = FfmpegCommands.baseLoopTiming(stickers, settings)
+        val timing = if (loopTiming.hasMotion) loopTiming else loopTiming.copy(durationSec = 30)
+        val baseDurSec = timing.durationSec
+        // Each base clip is looped this many times (stream copy) into one block, to keep the list short.
+        val blockLoops = 10
+        val blockSec = baseDurSec * blockLoops
+
+        val preparedStickers = prepareStickersToCache(stickers, "swiftcut_st_")
+        val textFilters = buildTextFilters(textLayers, settings.targetHeight)
+
+        // One block per distinct picture file, so a picture used twice is encoded once.
+        val distinct = pictures.map { it.item.uri }.distinct()
+        val blockFor = HashMap<Uri, File>()
+        var totalBlockBytes = 0L
+        for ((i, uri) in distinct.withIndex()) {
+            val stage = "Drawing picture ${i + 1} of ${distinct.size}"
+            onProgress(stage, 2 + (i * 20) / distinct.size, "")
+            val imagePath = normalizeImageToJpg(uri, "swiftcut_slide_$i.jpg")
+                ?: return RenderOutcome.Failure("Could not read picture ${i + 1}. Try another image.")
+            val baseClip = File(context.cacheDir, "swiftcut_slide_base_$i.mp4")
+            val cmd = FfmpegCommands.stillImageBaseLoopCommand(
+                imagePath = imagePath,
+                stickers = preparedStickers,
+                textFilters = textFilters,
+                settings = settings,
+                timing = timing,
+                outputPath = baseClip.absolutePath
+            )
+            val res = runFfmpegWithFallback(cmd, totalDurationMs = baseDurSec * 1000L) { _, _ -> }
+            File(imagePath).delete()
+            if (res !is RenderOutcome.Success) return res
+
+            val block = File(context.cacheDir, "swiftcut_slide_block_$i.mp4")
+            val loopRes = runFfmpegAsync(
+                FfmpegCommands.loopBlockCommand(baseClip.absolutePath, blockLoops, block.absolutePath),
+                totalDurationMs = blockSec * 1000L
+            ) { _, _ -> }
+            baseClip.delete()
+            if (loopRes !is RenderOutcome.Success) return loopRes
+            blockFor[uri] = block
+            totalBlockBytes += block.length()
+        }
+
+        val blockMs = blockSec * 1000L
+        val listFile = File(context.cacheDir, "swiftcut_slides_list.txt")
+        listFile.writeText(
+            FfmpegCommands.pictureShowConcatList(
+                entries = pictures.map { blockFor.getValue(it.item.uri).absolutePath to it.lengthMs },
+                blockMs = blockMs
+            )
+        )
+
+        val res = muxVideoWithAudioStudio(
+            loopVideoPath = listFile.absolutePath,
+            loopBytes = totalBlockBytes / distinct.size.coerceAtLeast(1),
+            loopDurationMs = blockMs,
+            audio = audio,
+            bgm = bgm,
+            settings = settings,
+            outputFile = outputFile,
+            progressOffset = 25,
+            progressSpan = 70,
+            videoInputArgs = "-f concat -safe 0 -i \"${listFile.absolutePath}\"",
+            onProgress = onProgress
+        )
+
+        listFile.delete()
+        blockFor.values.forEach { it.delete() }
+        return res
+    }
+
+    private sealed class AudioJoin {
+        data class Done(val mimeType: String, val durationMs: Long) : AudioJoin()
+        data class Stopped(val outcome: RenderOutcome) : AudioJoin()
+    }
+
+    /**
+     * Joins audio parts (each a trimmed range of a file) into [output], a Matroska audio file.
+     * - Same format for every part (always true when the parts are cuts of one file): the concat
+     *   demuxer stream-copies each range with inpoint/outpoint. A 10-hour file joins in seconds.
+     * - Mixed formats: each range is decoded, converted to 44.1 kHz stereo and encoded once to AAC.
+     */
+    private suspend fun joinAudioParts(
+        parts: List<AudioClip>,
+        output: File,
+        onProgress: (String, Int, String) -> Unit
+    ): AudioJoin {
+        val totalMs = parts.sumOf { it.playLengthMs }.coerceAtLeast(1000L)
+        val distinct = parts.map { it.uri }.distinct()
+        val sourceBytes = distinct.sumOf { uri ->
+            querySizeBytes(uri).takeIf { it > 0L }
+                ?: ((parts.first { it.uri == uri }.durationMs / 1000L) * UNKNOWN_AUDIO_BYTES_PER_SEC)
+        }
+        checkFreeSpace(sourceBytes * 2 + SPACE_MARGIN_BYTES, "join the audio")?.let { return AudioJoin.Stopped(it) }
+
+        val localPath = HashMap<Uri, String>()
+        val copies = mutableListOf<String>()
+        try {
+            for ((i, uri) in distinct.withIndex()) {
+                onProgress("Reading audio ${i + 1} of ${distinct.size}", (i * 40) / distinct.size, "")
+                if (uri.scheme == "file" && uri.path != null) {
+                    localPath[uri] = uri.path!!
+                    continue
+                }
+                val name = parts.first { it.uri == uri }.displayName
+                val ext = name.substringAfterLast('.', "m4a").filter { it.isLetterOrDigit() }.take(5).ifBlank { "m4a" }
+                val copied = copyFileToCache(uri, "swiftcut_part_src_$i.$ext")
+                    ?: return AudioJoin.Stopped(RenderOutcome.Failure("Could not read audio: $name"))
+                localPath[uri] = copied
+                copies.add(copied)
+            }
+
+            val paths = parts.map { localPath.getValue(it.uri) }
+            val sameFormat = distinct.size == 1 || haveSameAudioFormat(distinct.map { localPath.getValue(it) })
+            var res: RenderOutcome = RenderOutcome.Failure("Audio needs re-encoding.")
+            var mime = parts.first().mimeType
+            if (sameFormat) {
+                val listFile = File(context.cacheDir, "swiftcut_parts_list.txt")
+                listFile.writeText(FfmpegCommands.audioPartsConcatList(paths.zip(parts)))
+                res = runFfmpegAsync(
+                    FfmpegCommands.audioPartsCopyJoinCommand(listFile.absolutePath, output.absolutePath),
+                    totalDurationMs = totalMs
+                ) { pct, spd -> onProgress("Joining audio (no re-encode)", 40 + (pct * 60) / 100, spd) }
+                listFile.delete()
+            }
+            if (res is RenderOutcome.Cancelled) return AudioJoin.Stopped(res)
+            if (res !is RenderOutcome.Success) {
+                res = runFfmpegAsync(
+                    FfmpegCommands.audioPartsReencodeJoinCommand(paths.zip(parts), output.absolutePath),
+                    totalDurationMs = totalMs
+                ) { pct, spd -> onProgress("Joining audio (AAC)", 40 + (pct * 60) / 100, spd) }
+                mime = "audio/mp4"
+            }
+            if (res !is RenderOutcome.Success) return AudioJoin.Stopped(res)
+            if (!output.exists() || output.length() == 0L) {
+                return AudioJoin.Stopped(RenderOutcome.Failure("Joining the audio produced an empty file."))
+            }
+            val durMs = probeDurationMs(output.absolutePath) ?: totalMs
+            return AudioJoin.Done(mimeType = mime, durationMs = durMs)
+        } finally {
+            copies.forEach { runCatching { File(it).delete() } }
+        }
+    }
+
+    /** True when every file's first audio stream has the same codec, profile, sample rate and channels. */
+    private fun haveSameAudioFormat(paths: List<String>): Boolean {
+        var firstSignature: String? = null
+        for (path in paths) {
+            val info = runCatching { FFprobeKit.getMediaInformation(path)?.mediaInformation }.getOrNull()
+                ?: return false
+            val audio = info.streams?.firstOrNull { it.type == "audio" } ?: return false
+            val signature = listOf(
+                audio.codec,
+                audio.getStringProperty("profile"),
+                audio.sampleRate,
+                audio.channelLayout,
+                audio.getNumberProperty("channels")
+            ).joinToString("|")
+            if (firstSignature == null) firstSignature = signature
+            else if (signature != firstSignature) return false
+        }
+        return true
+    }
+
     private suspend fun exportLoopVideoFast(
         visual: VisualClip,
         audio: AudioClip?,
@@ -311,6 +547,8 @@ class FastRenderEngine(private val context: Context) {
         outputFile: File,
         progressOffset: Int,
         progressSpan: Int,
+        /** FFmpeg input for the picture track. By default [loopVideoPath] repeated for as long as the audio. */
+        videoInputArgs: String = "-stream_loop -1 -i \"$loopVideoPath\"",
         onProgress: (String, Int, String) -> Unit
     ): RenderOutcome {
         checkSpaceForMux(loopBytes, loopDurationMs, audio, bgm, settings.container)?.let { return it }
@@ -336,6 +574,7 @@ class FastRenderEngine(private val context: Context) {
             outputFile = outputFile,
             progressOffset = progressOffset,
             progressSpan = progressSpan,
+            videoInputArgs = videoInputArgs,
             onProgress = onProgress
         )
 
@@ -354,6 +593,7 @@ class FastRenderEngine(private val context: Context) {
                     outputFile = outputFile,
                     progressOffset = progressOffset,
                     progressSpan = progressSpan,
+                    videoInputArgs = videoInputArgs,
                     onProgress = onProgress
                 )
                 File(cachedAudio).delete()
@@ -377,6 +617,7 @@ class FastRenderEngine(private val context: Context) {
         outputFile: File,
         progressOffset: Int,
         progressSpan: Int,
+        videoInputArgs: String = "-stream_loop -1 -i \"$loopVideoPath\"",
         onProgress: (String, Int, String) -> Unit
     ): RenderOutcome {
         val targetDurMs = (audio.trimEndMs - audio.trimStartMs).coerceAtLeast(1000L)
@@ -387,7 +628,8 @@ class FastRenderEngine(private val context: Context) {
                 audioPath = audioPath,
                 trimArgs = FfmpegCommands.audioTrimArgs(audio),
                 container = settings.container,
-                outputPath = outputFile.absolutePath
+                outputPath = outputFile.absolutePath,
+                videoInputArgs = videoInputArgs
             )
             return runFfmpegAsync(cmd, totalDurationMs = targetDurMs) { pct, spd ->
                 onProgress("Instant Stream-Copy Muxing...", progressOffset + ((pct * progressSpan) / 100), spd)
@@ -421,7 +663,8 @@ class FastRenderEngine(private val context: Context) {
                 audioPath = encodedAudio.absolutePath,
                 trimArgs = "",
                 container = settings.container,
-                outputPath = outputFile.absolutePath
+                outputPath = outputFile.absolutePath,
+                videoInputArgs = videoInputArgs
             )
             return runFfmpegAsync(muxCmd, totalDurationMs = targetDurMs) { pct, spd ->
                 onProgress(
@@ -445,8 +688,8 @@ class FastRenderEngine(private val context: Context) {
         val videoInput = resolveDirectSafPath(visual.uri)
             ?: return RenderOutcome.Failure("Could not access video file.")
 
-        // With an audio track loaded, the editor's trim handles trim the audio (see
-        // EditorViewModel.updateTrimRange), so the command applies that trim too.
+        // The video's own Trim sets visual.trimStartMs/trimEndMs; an audio track keeps its own trim
+        // (the audio part's Trim), and several parts arrive here already joined into one.
         val audioInput = audio?.let {
             resolveDirectSafPath(it.uri) ?: return RenderOutcome.Failure("Could not access audio file.")
         }

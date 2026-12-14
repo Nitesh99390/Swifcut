@@ -610,4 +610,94 @@ class FfmpegCommandsTest {
         assertEquals("aac", args.valueOf("-c:a"))
         assertEquals("/c/chapters_merged_master.m4a", args.last())
     }
+
+    // ---------------------------------------------------------------------------------------------
+    // Picture show and audio parts
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    fun pictureShowConcatList_listsWholeBlocksThenCutsTheRest() {
+        val list = FfmpegCommands.pictureShowConcatList(
+            entries = listOf("/c/a.mp4" to 450_000L, "/c/b.mp4" to 180_000L, "/c/a.mp4" to 600_000L),
+            blockMs = 300_000L
+        )
+        assertEquals(
+            "ffconcat version 1.0\n" +
+                // 450 s = one 300 s block + 150 s of the next
+                "file '/c/a.mp4'\n" +
+                "file '/c/a.mp4'\noutpoint 150.000\n" +
+                // 180 s is shorter than a block
+                "file '/c/b.mp4'\noutpoint 180.000\n" +
+                // the last picture gets 2 s more: 602 s = two blocks + 2 s
+                "file '/c/a.mp4'\n" +
+                "file '/c/a.mp4'\n" +
+                "file '/c/a.mp4'\noutpoint 2.000\n",
+            list
+        )
+    }
+
+    @Test
+    fun pictureShowConcatList_escapesQuotesInPaths() {
+        val list = FfmpegCommands.pictureShowConcatList(listOf("/c/it's.mp4" to 10_000L), blockMs = 300_000L, tailMs = 0L)
+        assertTrue(list.contains("file '/c/it'\\''s.mp4'"))
+    }
+
+    @Test
+    fun loopBlockCommand_streamCopiesTheBaseClipNTimes() {
+        val args = ffmpegArgs(FfmpegCommands.loopBlockCommand("/c/base.mp4", 10, "/c/block.mp4"))
+        assertEquals("9", args.valueOf("-stream_loop"))
+        assertEquals("copy", args.valueOf("-c:v"))
+        assertEquals("/c/block.mp4", args.last())
+    }
+
+    @Test
+    fun muxCopyCommand_canTakeAConcatListAsThePictureTrack() {
+        val args = ffmpegArgs(
+            FfmpegCommands.muxCopyCommand(
+                loopVideoPath = "/c/list.txt",
+                audioPath = "/c/joined.mka",
+                trimArgs = "",
+                container = OutputContainer.MKV,
+                outputPath = "/c/o.mkv",
+                videoInputArgs = "-f concat -safe 0 -i \"/c/list.txt\""
+            )
+        )
+        assertEquals(listOf("-y", "-f", "concat", "-safe", "0", "-i", "/c/list.txt", "-i", "/c/joined.mka"), args.subList(0, 9))
+        assertFalse(args.contains("-stream_loop"))
+        assertTrue(args.contains("-shortest"))
+    }
+
+    @Test
+    fun audioPartsConcatList_writesOnlyTheTrimPointsThatAreNeeded() {
+        val whole = audio(durationMs = 60_000L)
+        val head = audio(durationMs = 60_000L, trimEndMs = 20_500L)
+        val tail = audio(durationMs = 60_000L, trimStartMs = 20_500L)
+        val list = FfmpegCommands.audioPartsConcatList(listOf("/c/a.mp3" to head, "/c/b.mp3" to whole, "/c/a.mp3" to tail))
+        assertEquals(
+            "ffconcat version 1.0\n" +
+                "file '/c/a.mp3'\noutpoint 20.500\n" +
+                "file '/c/b.mp3'\n" +
+                "file '/c/a.mp3'\ninpoint 20.500\n",
+            list
+        )
+    }
+
+    @Test
+    fun audioPartsCopyJoinCommand_copiesTheAudio() {
+        val args = ffmpegArgs(FfmpegCommands.audioPartsCopyJoinCommand("/c/parts.txt", "/c/joined.mka"))
+        assertEquals("concat", args.valueOf("-f"))
+        assertEquals("copy", args.valueOf("-c:a"))
+        assertEquals("/c/joined.mka", args.last())
+    }
+
+    @Test
+    fun audioPartsReencodeJoinCommand_trimsEachInputAndJoinsToAac() {
+        val a = audio(durationMs = 60_000L, trimStartMs = 5_000L, trimEndMs = 15_000L)
+        val b = audio(mimeType = "audio/mpeg", durationMs = 30_000L)
+        val args = ffmpegArgs(FfmpegCommands.audioPartsReencodeJoinCommand(listOf("/c/a.m4a" to a, "/c/b.mp3" to b), "/c/j.mka"))
+        assertEquals(listOf("-ss", "5.000", "-t", "10.000", "-i", "/c/a.m4a"), args.subList(1, 7))
+        assertEquals(listOf("-ss", "0.000", "-t", "30.000", "-i", "/c/b.mp3"), args.subList(7, 13))
+        assertTrue(args.valueOf("-filter_complex")!!.endsWith("[c0][c1]concat=n=2:v=0:a=1[aout]"))
+        assertEquals("aac", args.valueOf("-c:a"))
+    }
 }

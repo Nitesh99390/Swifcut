@@ -180,8 +180,14 @@ sealed class ExportState {
 }
 
 data class EditorUiState(
+    /** The picture or video. In a picture project this is the first picture. */
     val visualClip: VisualClip? = null,
+    /** Pictures that follow [visualClip], in order. Only used when [visualClip] is a picture. */
+    val extraImages: List<VisualClip> = emptyList(),
+    /** The first audio part. Its volume and fades apply to the whole audio. */
     val audioClip: AudioClip? = null,
+    /** Audio parts that play after [audioClip], in order. Each one plays trimStartMs..trimEndMs of its file. */
+    val extraAudio: List<AudioClip> = emptyList(),
     val bgmClip: BgmClip? = null,
     val stickers: List<StickerOverlay> = emptyList(),
     val selectedStickerId: String? = null,
@@ -211,15 +217,80 @@ data class EditorUiState(
                 a.fadeOutSec > 0
         }
 
+    /** Every audio part in play order. */
+    val audioParts: List<AudioClip>
+        get() = listOfNotNull(audioClip) + extraAudio
+
+    /** Every picture in show order; empty unless this is a picture project. */
+    val pictures: List<VisualClip>
+        get() = if (visualClip?.type == VisualType.STATIC_IMAGE) listOf(visualClip) + extraImages else emptyList()
+
+    /** Length of all audio parts played back to back. */
+    val audioDurationMs: Long
+        get() = audioParts.sumOf { it.playLengthMs }
+
     val totalDurationMs: Long
         get() {
-            val audioDur = audioClip?.let { (it.trimEndMs - it.trimStartMs).coerceAtLeast(0L) } ?: 0L
+            val audioDur = audioDurationMs
             val visualDur = visualClip?.let { (it.trimEndMs - it.trimStartMs).coerceAtLeast(0L) } ?: 0L
             return when (visualClip?.type) {
-                VisualType.STATIC_IMAGE, VisualType.LOOP_VIDEO ->
+                VisualType.STATIC_IMAGE ->
+                    if (audioDur > 0L) audioDur else pictures.sumOf { it.durationMs.coerceAtLeast(MIN_PICTURE_MS) }.coerceAtLeast(10_000L)
+                VisualType.LOOP_VIDEO ->
                     if (audioDur > 0L) audioDur else visualDur.coerceAtLeast(10_000L)
                 VisualType.STANDARD_VIDEO -> maxOf(visualDur, audioDur)
                 null -> audioDur
             }
         }
+
+    /**
+     * Where each picture sits on the timeline. Every picture shows for its own durationMs, except
+     * the last one, which runs to the end of the audio. Pictures that start after the audio has
+     * ended get an empty span (start == end): they are left out of the export.
+     */
+    val pictureSpans: List<TimeSpan<VisualClip>>
+        get() {
+            val list = pictures
+            if (list.isEmpty()) return emptyList()
+            val hasAudio = audioDurationMs > 0L
+            val total = totalDurationMs
+            var t = 0L
+            return list.mapIndexed { i, clip ->
+                val start = t
+                val natural = start + clip.durationMs.coerceAtLeast(MIN_PICTURE_MS)
+                val end = when {
+                    i == list.lastIndex && hasAudio -> maxOf(total, start)
+                    hasAudio -> minOf(natural, total).coerceAtLeast(start)
+                    else -> natural
+                }
+                t = natural
+                TimeSpan(clip, start, if (hasAudio) end.coerceAtMost(total).coerceAtLeast(start) else end)
+            }
+        }
+
+    /** Where each audio part sits on the timeline. */
+    val audioSpans: List<TimeSpan<AudioClip>>
+        get() {
+            var t = 0L
+            return audioParts.map { part ->
+                val start = t
+                t += part.playLengthMs
+                TimeSpan(part, start, t)
+            }
+        }
+
+    companion object {
+        /** Shortest time a picture can be on screen. */
+        const val MIN_PICTURE_MS = 1_000L
+    }
 }
+
+/** A clip placed on the timeline from [startMs] (inclusive) to [endMs] (exclusive). */
+data class TimeSpan<T>(val item: T, val startMs: Long, val endMs: Long) {
+    val lengthMs: Long get() = endMs - startMs
+    operator fun contains(ms: Long): Boolean = ms in startMs until endMs
+}
+
+/** How long this part plays: its trimmed range. */
+val AudioClip.playLengthMs: Long
+    get() = (trimEndMs - trimStartMs).coerceAtLeast(0L)

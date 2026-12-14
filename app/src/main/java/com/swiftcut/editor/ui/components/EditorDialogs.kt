@@ -20,6 +20,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Movie
+import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material.icons.outlined.NotificationsNone
 import androidx.compose.material.icons.outlined.Repeat
 import androidx.compose.material3.*
@@ -45,20 +46,27 @@ import kotlin.math.roundToInt
 @Composable
 fun MediaSourcePickerDialog(
     onDismiss: () -> Unit,
-    onPickType: (VisualType) -> Unit
+    onPickType: (VisualType) -> Unit,
+    onPickAudio: () -> Unit
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = Dusk,
         shape = RoundedCornerShape(28.dp),
-        title = { Text("Add a picture or video", style = SwiftType.Title.copy(fontSize = 20.sp), color = Paper) },
+        title = { Text("Add media", style = SwiftType.Title.copy(fontSize = 20.sp), color = Paper) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 SourceOption(
                     icon = Icons.Outlined.Image,
-                    title = "Cover image",
-                    body = "One picture for the whole video. The fastest export.",
+                    title = "Pictures",
+                    body = "One or more pictures. They go in at the playhead, and you choose how long each one shows. The fastest export.",
                     onClick = { onPickType(VisualType.STATIC_IMAGE) }
+                )
+                SourceOption(
+                    icon = Icons.Outlined.MusicNote,
+                    title = "Audio",
+                    body = "One or more audio files. They play one after another, after any audio already added.",
+                    onClick = onPickAudio
                 )
                 SourceOption(
                     icon = Icons.Outlined.Repeat,

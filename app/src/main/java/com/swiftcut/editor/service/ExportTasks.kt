@@ -25,10 +25,12 @@ class ExportTask(
 
 object ExportTasks {
 
-    /** The normal single export: one visual + one audio track. */
+    /** The normal single export: the pictures (or one video) with every audio part, back to back. */
     fun single(state: EditorUiState): ExportTask {
         val visual = state.visualClip
         val audio = state.audioClip
+        val audioParts = state.audioParts
+        val pictures = state.pictureSpans
         val bgm = state.bgmClip
         val stickers = state.stickers
         val textLayers = state.textLayers
@@ -41,6 +43,8 @@ object ExportTasks {
                 stickers = stickers,
                 textLayers = textLayers,
                 settings = settings,
+                pictures = pictures,
+                audioParts = audioParts,
                 onProgress = { stage, pct, speed -> progress(ExportState.Running(stage, pct, speed)) }
             ).toExportState()
         }
