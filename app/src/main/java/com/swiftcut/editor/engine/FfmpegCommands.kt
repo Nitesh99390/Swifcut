@@ -272,10 +272,12 @@ internal object FfmpegCommands {
         audioPath: String,
         trimArgs: String,
         container: OutputContainer,
-        outputPath: String
+        outputPath: String,
+        /** The picture track's input. By default [loopVideoPath] repeated for as long as the audio. */
+        videoInputArgs: String = "-stream_loop -1 -i \"$loopVideoPath\""
     ): String {
         val movFlags = if (container == OutputContainer.MP4) "-movflags +faststart" else ""
-        return "-y -stream_loop -1 -i \"$loopVideoPath\" $trimArgs -i \"$audioPath\" " +
+        return "-y $videoInputArgs $trimArgs -i \"$audioPath\" " +
             "-map 0:v:0 -map 1:a:0 -c:v copy -c:a copy -shortest $movFlags \"$outputPath\""
     }
 
@@ -369,6 +371,72 @@ internal object FfmpegCommands {
             includeAnimatedNeonBar = false
         )
         return "-y $inputs -filter_complex \"$fc\" -map \"$outTag\" -frames:v 1 -q:v 2 \"$outputPath\""
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Picture show and audio parts
+    // ---------------------------------------------------------------------------------------------
+
+    private fun seconds(ms: Long): String = String.format(Locale.US, "%.3f", ms / 1000.0)
+
+    private fun quoteForConcat(path: String): String = "'${path.replace("'", "'\\''")}'"
+
+    /**
+     * Concat demuxer list for a picture show. Each entry is a picture's block file (its base clip
+     * looped by stream copy to [blockMs]) and how long that picture is on screen. Whole blocks are
+     * listed, then one more block cut with `outpoint` for the rest. The last picture gets [tailMs]
+     * extra, so the video never ends before the audio; `-shortest` ends it with the audio.
+     */
+    fun pictureShowConcatList(entries: List<Pair<String, Long>>, blockMs: Long, tailMs: Long = 2_000L): String {
+        val sb = StringBuilder("ffconcat version 1.0\n")
+        entries.forEachIndexed { idx, (path, lengthMs) ->
+            val wantMs = lengthMs + if (idx == entries.lastIndex) tailMs else 0L
+            val line = "file ${quoteForConcat(path)}\n"
+            repeat((wantMs / blockMs).toInt()) { sb.append(line) }
+            val restMs = wantMs % blockMs
+            if (restMs > 0L) sb.append(line).append("outpoint ").append(seconds(restMs)).append("\n")
+        }
+        return sb.toString()
+    }
+
+    /** Stretches a base clip to [loops] times its length by stream copy. */
+    fun loopBlockCommand(basePath: String, loops: Int, outputPath: String): String =
+        "-y -stream_loop ${loops - 1} -i \"$basePath\" -map 0:v:0 -c:v copy \"$outputPath\""
+
+    /**
+     * Concat demuxer list that plays each audio part's trimmed range of its file, in order.
+     * `inpoint`/`outpoint` are left out where the part starts at the file's start or runs to its end.
+     */
+    fun audioPartsConcatList(parts: List<Pair<String, AudioClip>>): String {
+        val sb = StringBuilder("ffconcat version 1.0\n")
+        parts.forEach { (path, part) ->
+            sb.append("file ").append(quoteForConcat(path)).append("\n")
+            if (part.trimStartMs > 0L) sb.append("inpoint ").append(seconds(part.trimStartMs)).append("\n")
+            if (part.trimEndMs < part.durationMs) sb.append("outpoint ").append(seconds(part.trimEndMs)).append("\n")
+        }
+        return sb.toString()
+    }
+
+    /** Joins audio parts of one format without re-encoding. Output is Matroska audio (.mka). */
+    fun audioPartsCopyJoinCommand(listFilePath: String, outputPath: String): String =
+        "-y -f concat -safe 0 -i \"$listFilePath\" -map 0:a:0 -c:a copy \"$outputPath\""
+
+    /**
+     * Joins audio parts of different formats: each part's range is read with input `-ss`/`-t`,
+     * converted to 44.1 kHz stereo, and the joined track is encoded once to AAC.
+     */
+    fun audioPartsReencodeJoinCommand(parts: List<Pair<String, AudioClip>>, outputPath: String): String {
+        val inputs = StringBuilder()
+        val fc = StringBuilder()
+        parts.forEachIndexed { i, (path, part) ->
+            inputs.append("-ss ").append(seconds(part.trimStartMs))
+                .append(" -t ").append(seconds((part.trimEndMs - part.trimStartMs).coerceAtLeast(0L)))
+                .append(" -i \"").append(path).append("\" ")
+            fc.append("[$i:a:0]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[c$i];")
+        }
+        parts.indices.forEach { fc.append("[c$it]") }
+        fc.append("concat=n=${parts.size}:v=0:a=1[aout]")
+        return "-y $inputs-filter_complex \"$fc\" -map \"[aout]\" -c:a aac -b:a 128k \"$outputPath\""
     }
 
     // ---------------------------------------------------------------------------------------------

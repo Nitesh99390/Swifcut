@@ -31,7 +31,25 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val stickers: List<StickerOverlay>,
         val textLayers: List<TextOverlay>,
         val exportSettings: ExportSettings,
-        val bgmClip: BgmClip?
+        val bgmClip: BgmClip?,
+        val visualClip: VisualClip?,
+        val extraImages: List<VisualClip>,
+        val audioClip: AudioClip?,
+        val extraAudio: List<AudioClip>
+    )
+
+    private fun EditorUiState.snapshot() =
+        UndoSnapshot(stickers, textLayers, exportSettings, bgmClip, visualClip, extraImages, audioClip, extraAudio)
+
+    private fun EditorUiState.restore(snap: UndoSnapshot) = copy(
+        stickers = snap.stickers,
+        textLayers = snap.textLayers,
+        exportSettings = snap.exportSettings,
+        bgmClip = snap.bgmClip,
+        visualClip = snap.visualClip,
+        extraImages = snap.extraImages,
+        audioClip = snap.audioClip,
+        extraAudio = snap.extraAudio
     )
 
     private val projectRepo = ProjectRepository(application)
@@ -73,8 +91,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private val redoStack = ArrayDeque<UndoSnapshot>()
 
     private fun pushUndoSnapshot() {
-        val s = _uiState.value
-        undoStack.addLast(UndoSnapshot(s.stickers, s.textLayers, s.exportSettings, s.bgmClip))
+        undoStack.addLast(_uiState.value.snapshot())
         if (undoStack.size > 25) undoStack.removeFirst()
         redoStack.clear()
         syncUndoFlags()
@@ -86,15 +103,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun undo() {
         if (undoStack.isEmpty()) return
-        val cur = _uiState.value
-        redoStack.addLast(UndoSnapshot(cur.stickers, cur.textLayers, cur.exportSettings, cur.bgmClip))
+        redoStack.addLast(_uiState.value.snapshot())
         val prev = undoStack.removeLast()
         _uiState.update {
-            it.copy(
-                stickers = prev.stickers,
-                textLayers = prev.textLayers,
-                exportSettings = prev.exportSettings,
-                bgmClip = prev.bgmClip,
+            it.restore(prev).copy(
+                playheadMs = it.playheadMs.coerceAtMost(it.restore(prev).totalDurationMs),
                 canUndo = undoStack.isNotEmpty(),
                 canRedo = redoStack.isNotEmpty()
             )
@@ -103,15 +116,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun redo() {
         if (redoStack.isEmpty()) return
-        val cur = _uiState.value
-        undoStack.addLast(UndoSnapshot(cur.stickers, cur.textLayers, cur.exportSettings, cur.bgmClip))
+        undoStack.addLast(_uiState.value.snapshot())
         val next = redoStack.removeLast()
         _uiState.update {
-            it.copy(
-                stickers = next.stickers,
-                textLayers = next.textLayers,
-                exportSettings = next.exportSettings,
-                bgmClip = next.bgmClip,
+            it.restore(next).copy(
+                playheadMs = it.playheadMs.coerceAtMost(it.restore(next).totalDurationMs),
                 canUndo = undoStack.isNotEmpty(),
                 canRedo = redoStack.isNotEmpty()
             )
@@ -132,7 +141,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 stickers = state.stickers.map { st ->
                     if (st.id == id) {
                         st.copy(
-                            widthFraction = (st.widthFraction * zoomFactor).coerceIn(0.10f, 0.80f),
+                            widthFraction = (st.widthFraction * zoomFactor).coerceIn(0.05f, 0.95f),
                             rotationDeg = (st.rotationDeg + rotationDeltaDeg) % 360f
                         )
                     } else st
@@ -229,7 +238,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 visualClip = null,
+                extraImages = emptyList(),
                 audioClip = null,
+                extraAudio = emptyList(),
                 bgmClip = null,
                 stickers = emptyList(),
                 selectedStickerId = null,
@@ -247,6 +258,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val name = queryDisplayName(uri)
             val durationMs = if (type == VisualType.STATIC_IMAGE) 10_000L else probeDurationMs(uri).coerceAtLeast(1_000L)
+            pushUndoSnapshot()
             _uiState.update {
                 it.copy(
                     visualClip = VisualClip(
@@ -257,6 +269,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         trimStartMs = 0L,
                         trimEndMs = durationMs
                     ),
+                    extraImages = emptyList(),
                     playheadMs = 0L
                 )
             }
@@ -269,6 +282,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             val cleanBaseName = name.substringBeforeLast('.').ifBlank { "SwiftCut_Export" }
             val mime = getApplication<Application>().contentResolver.getType(uri) ?: "audio/mpeg"
             val durationMs = probeDurationMs(uri).coerceAtLeast(1_000L)
+            pushUndoSnapshot()
             _uiState.update {
                 it.copy(
                     audioClip = AudioClip(
@@ -279,6 +293,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         trimStartMs = 0L,
                         trimEndMs = durationMs
                     ),
+                    extraAudio = emptyList(),
                     exportSettings = it.exportSettings.copy(outputFileName = cleanBaseName)
                 )
             }
@@ -409,7 +424,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { state ->
             state.copy(
                 stickers = state.stickers.map { st ->
-                    if (st.id == id) st.copy(widthFraction = widthFraction.coerceIn(0.10f, 0.75f), opacity = opacity.coerceIn(0.15f, 1.0f))
+                    if (st.id == id) st.copy(widthFraction = widthFraction.coerceIn(0.05f, 0.95f), opacity = opacity.coerceIn(0.15f, 1.0f))
                     else st
                 }
             )
@@ -569,6 +584,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
             state.copy(
                 visualClip = restoredVisual,
+                extraImages = if (restoredVisual !== state.visualClip) emptyList() else state.extraImages,
                 bgmClip = restoredBgm,
                 stickers = restoredStickers,
                 textLayers = tpl.textLayers,
@@ -593,11 +609,232 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(savedTemplates = updated) }
     }
 
+    // ---- Pictures and audio parts on the timeline ----
+
+    private fun EditorUiState.withPictures(list: List<VisualClip>): EditorUiState =
+        if (list.isEmpty()) copy(visualClip = null, extraImages = emptyList())
+        else copy(visualClip = list.first(), extraImages = list.drop(1))
+
+    /** Volume and fades live on the first part, so they move with it when the first part changes. */
+    private fun EditorUiState.withAudioParts(list: List<AudioClip>): EditorUiState {
+        if (list.isEmpty()) return copy(audioClip = null, extraAudio = emptyList())
+        val studio = audioClip
+        val first = list.first()
+        val head = if (studio != null && first.id != studio.id) {
+            first.copy(volume = studio.volume, fadeInSec = studio.fadeInSec, fadeOutSec = studio.fadeOutSec)
+        } else first
+        return copy(audioClip = head, extraAudio = list.drop(1))
+    }
+
+    /** Saves the current state for Undo before a drag (resize, move) changes it many times. */
+    fun beginEditGesture() = pushUndoSnapshot()
+
+    /**
+     * Adds pictures at the playhead. The picture under the playhead is cut there and the new
+     * pictures share the rest of its time. Near a picture's edge (under a second) nothing is cut:
+     * the picture and the new ones share its time equally. A video project becomes a picture project.
+     */
+    fun addPictures(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            val added = uris.map { uri ->
+                VisualClip(uri = uri, displayName = queryDisplayName(uri), type = VisualType.STATIC_IMAGE)
+            }
+            pushUndoSnapshot()
+            _uiState.update { st ->
+                val current = st.pictures
+                val minMs = EditorUiState.MIN_PICTURE_MS
+                if (current.isEmpty()) {
+                    val total = if (st.audioDurationMs > 0L) st.audioDurationMs else 10_000L * added.size
+                    val each = (total / added.size).coerceAtLeast(minMs)
+                    st.withPictures(added.map { it.copy(durationMs = each, trimEndMs = each) }).copy(
+                        playheadMs = 0L,
+                        statusToast = if (added.size == 1) "Picture added" else "${added.size} pictures added"
+                    )
+                } else {
+                    val spans = st.pictureSpans
+                    val ph = st.playheadMs
+                    val idx = spans.indexOfFirst { ph in it }.takeIf { it >= 0 } ?: spans.lastIndex
+                    val target = spans[idx]
+                    val canCut = ph - target.startMs >= minMs && target.endMs - ph >= minMs
+                    val list = current.toMutableList()
+                    if (canCut) {
+                        list[idx] = target.item.copy(durationMs = ph - target.startMs)
+                        val share = ((target.endMs - ph) / added.size).coerceAtLeast(minMs)
+                        list.addAll(idx + 1, added.map { it.copy(durationMs = share) })
+                    } else {
+                        val share = (target.lengthMs / (added.size + 1)).coerceAtLeast(minMs)
+                        list[idx] = target.item.copy(durationMs = share)
+                        list.addAll(idx + 1, added.map { it.copy(durationMs = share) })
+                    }
+                    val startsAt = if (canCut) ph else target.startMs + (target.lengthMs / (added.size + 1))
+                    st.withPictures(list).copy(
+                        statusToast = (if (added.size == 1) "Picture added at " else "${added.size} pictures added from ") +
+                            formatTimecode(startsAt)
+                    )
+                }
+            }
+        }
+    }
+
+    fun replacePicture(id: String, uri: Uri) {
+        viewModelScope.launch {
+            val name = queryDisplayName(uri)
+            pushUndoSnapshot()
+            _uiState.update { st ->
+                st.withPictures(st.pictures.map { if (it.id == id) it.copy(uri = uri, displayName = name) else it })
+            }
+        }
+    }
+
+    /** Sets how long a picture stays on screen. Pictures after it move along. */
+    fun setPictureDuration(id: String, durationMs: Long) {
+        _uiState.update { st ->
+            val ms = durationMs.coerceAtLeast(EditorUiState.MIN_PICTURE_MS)
+            st.withPictures(st.pictures.map { if (it.id == id) it.copy(durationMs = ms) else it })
+        }
+    }
+
+    /** Removes a picture. The picture before it takes over its time. */
+    fun deletePicture(id: String) {
+        pushUndoSnapshot()
+        _uiState.update { st ->
+            val list = st.pictures.toMutableList()
+            val idx = list.indexOfFirst { it.id == id }
+            if (idx < 0) return@update st
+            val removed = list.removeAt(idx)
+            if (idx > 0) {
+                val prev = list[idx - 1]
+                list[idx - 1] = prev.copy(durationMs = prev.durationMs + removed.durationMs)
+            }
+            st.withPictures(list).copy(statusToast = "Picture removed")
+        }
+    }
+
+    /** Adds audio files after the last part. The first audio of a project also names the export. */
+    fun addAudioParts(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            val resolver = getApplication<Application>().contentResolver
+            val added = uris.map { uri ->
+                val dur = probeDurationMs(uri).coerceAtLeast(1_000L)
+                AudioClip(
+                    uri = uri,
+                    displayName = queryDisplayName(uri),
+                    mimeType = resolver.getType(uri) ?: "audio/mpeg",
+                    durationMs = dur,
+                    trimStartMs = 0L,
+                    trimEndMs = dur
+                )
+            }
+            pushUndoSnapshot()
+            _uiState.update { st ->
+                val wasEmpty = st.audioParts.isEmpty()
+                val next = st.withAudioParts(st.audioParts + added)
+                if (wasEmpty) {
+                    next.copy(
+                        exportSettings = next.exportSettings.copy(
+                            outputFileName = added.first().displayName.substringBeforeLast('.').ifBlank { "SwiftCut_Export" }
+                        ),
+                        statusToast = if (added.size == 1) null else "${added.size} audio files added"
+                    )
+                } else {
+                    next.copy(statusToast = if (added.size == 1) "Audio added at the end" else "${added.size} audio files added at the end")
+                }
+            }
+        }
+    }
+
+    fun replaceAudioPart(id: String, uri: Uri) {
+        viewModelScope.launch {
+            val dur = probeDurationMs(uri).coerceAtLeast(1_000L)
+            val replacement = AudioClip(
+                uri = uri,
+                displayName = queryDisplayName(uri),
+                mimeType = getApplication<Application>().contentResolver.getType(uri) ?: "audio/mpeg",
+                durationMs = dur,
+                trimStartMs = 0L,
+                trimEndMs = dur
+            )
+            pushUndoSnapshot()
+            _uiState.update { st ->
+                st.withAudioParts(st.audioParts.map { if (it.id == id) replacement else it })
+            }
+        }
+    }
+
+    /** Cuts the audio part under [atMs] in two. Returns false when [atMs] is too close to a part's edge. */
+    fun splitAudioAt(atMs: Long): Boolean {
+        val st = _uiState.value
+        val span = st.audioSpans.firstOrNull { atMs in it } ?: return false
+        if (atMs - span.startMs < 500L || span.endMs - atMs < 500L) {
+            _uiState.update { it.copy(statusToast = "Move the playhead a little away from the edge to cut") }
+            return false
+        }
+        val part = span.item
+        val cutInFile = part.trimStartMs + (atMs - span.startMs)
+        val left = part.copy(trimEndMs = cutInFile)
+        val right = part.copy(id = java.util.UUID.randomUUID().toString(), trimStartMs = cutInFile, volume = 1f, fadeInSec = 0, fadeOutSec = 0)
+        pushUndoSnapshot()
+        _uiState.update { s ->
+            val list = s.audioParts.flatMap { if (it.id == part.id) listOf(left, right) else listOf(it) }
+            s.withAudioParts(list).copy(statusToast = "Cut at ${formatTimecode(atMs)}")
+        }
+        return true
+    }
+
+    fun deleteAudioPart(id: String) {
+        pushUndoSnapshot()
+        _uiState.update { st ->
+            val next = st.withAudioParts(st.audioParts.filterNot { it.id == id })
+            next.copy(
+                playheadMs = st.playheadMs.coerceAtMost(next.totalDurationMs),
+                statusToast = "Audio part removed"
+            )
+        }
+    }
+
+    /** Removes the video (or all pictures) from the project. */
+    fun removeVisual() {
+        pushUndoSnapshot()
+        _uiState.update { st ->
+            val next = st.copy(visualClip = null, extraImages = emptyList())
+            next.copy(playheadMs = st.playheadMs.coerceAtMost(next.totalDurationMs), statusToast = "Removed")
+        }
+    }
+
+    fun resizeTextLayer(id: String, fontSizeSp: Int) {
+        _uiState.update { st ->
+            st.copy(textLayers = st.textLayers.map { if (it.id == id) it.copy(fontSizeSp = fontSizeSp.coerceIn(12, 240)) else it })
+        }
+    }
+
+    /** Plays only [startMs]..[endMs] of one audio part's file. */
+    fun trimAudioPart(id: String, startMs: Long, endMs: Long) {
+        pushUndoSnapshot()
+        _uiState.update { st ->
+            val list = st.audioParts.map { part ->
+                if (part.id != id) part
+                else {
+                    val s = startMs.coerceIn(0L, (part.durationMs - 1000L).coerceAtLeast(0L))
+                    val e = endMs.coerceIn((s + 1000L).coerceAtMost(part.durationMs), part.durationMs)
+                    part.copy(trimStartMs = s, trimEndMs = e)
+                }
+            }
+            val next = st.withAudioParts(list)
+            next.copy(playheadMs = st.playheadMs.coerceAtMost(next.totalDurationMs))
+        }
+    }
+
     fun updateTrimRange(startMs: Long, endMs: Long) {
         _uiState.update { state ->
             val audio = state.audioClip
             val visual = state.visualClip
-            if (audio != null) {
+            if (visual != null && visual.type == VisualType.STANDARD_VIDEO) {
+                val s = startMs.coerceIn(0L, (visual.durationMs - 1000L).coerceAtLeast(0L))
+                val e = endMs.coerceIn((s + 1000L).coerceAtMost(visual.durationMs), visual.durationMs)
+                state.copy(visualClip = visual.copy(trimStartMs = s, trimEndMs = e))
+            } else if (audio != null) {
                 val s = startMs.coerceIn(0L, (audio.durationMs - 1000L).coerceAtLeast(0L))
                 val e = endMs.coerceIn((s + 1000L).coerceAtMost(audio.durationMs), audio.durationMs)
                 state.copy(audioClip = audio.copy(trimStartMs = s, trimEndMs = e))

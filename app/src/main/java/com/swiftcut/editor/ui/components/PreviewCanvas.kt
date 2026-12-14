@@ -11,6 +11,7 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -55,9 +56,9 @@ fun PreviewCanvas(
     onTransformSticker: (String, Float, Float) -> Unit,
     onSelectText: (String?) -> Unit,
     onMoveText: (String, Float, Float) -> Unit,
-    onCenterSelected: () -> Unit,
-    onEditSelected: () -> Unit,
-    onDeleteSelected: () -> Unit,
+    onResizeText: (String, Int) -> Unit,
+    onResizeSticker: (String, Float) -> Unit,
+    onLayerGestureStart: () -> Unit,
     isFullscreen: Boolean = false,
     onToggleFullscreen: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -74,7 +75,10 @@ fun PreviewCanvas(
         label = "bar_swing"
     )
 
-    val hasSelectedLayer = state.selectedStickerId != null || state.selectedTextId != null
+    // In a picture project, show the picture that is on screen at the playhead.
+    val pictureUri = state.pictureSpans.firstOrNull { state.playheadMs in it }?.item?.uri
+        ?: state.pictureSpans.lastOrNull { it.lengthMs > 0L }?.item?.uri
+        ?: state.visualClip?.uri
 
     Box(
         modifier = modifier
@@ -101,7 +105,7 @@ fun PreviewCanvas(
                     modifier = Modifier.fillMaxSize()
                 )
             } else if (state.visualClip != null) {
-                val imgUri = state.visualClip.uri
+                val imgUri = pictureUri
                 if (state.exportSettings.backgroundStyle == CanvasBackgroundStyle.BLUR) {
                     AsyncImage(model = imgUri, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize().blur(22.dp))
                     Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.25f)))
@@ -180,74 +184,105 @@ fun PreviewCanvas(
                 )
             }
 
-            // Draggable GIF & PNG Stickers
+            // GIF and PNG overlays, the same size as in the export: a share of the video's width.
             state.stickers.forEach { st ->
-                val isSelected = state.selectedStickerId == st.id
-                val offsetX = ((st.normalizedX - 0.5f) * canvasSize.width).roundToInt()
-                val offsetY = ((st.normalizedY - 0.5f) * canvasSize.height).roundToInt()
-                val stickerWidthDp = with(density) { (canvasSize.width * st.widthFraction).toDp() }
+                key(st.id) {
+                    val isSelected = state.selectedStickerId == st.id
+                    val offsetX = ((st.normalizedX - 0.5f) * canvasSize.width).roundToInt()
+                    val offsetY = ((st.normalizedY - 0.5f) * canvasSize.height).roundToInt()
+                    val stickerWidthDp = with(density) { (canvasSize.width * st.widthFraction).toDp() }
+                    val latest by rememberUpdatedState(st)
+                    var startWidth by remember { mutableFloatStateOf(st.widthFraction) }
 
-                Box(
-                    modifier = Modifier
-                        .offset { IntOffset(offsetX, offsetY) }
-                        .graphicsLayer { rotationZ = st.rotationDeg }
-                        .width(stickerWidthDp.coerceAtLeast(36.dp))
-                        .alpha(st.opacity)
-                        .then(if (isSelected) Modifier.border(2.dp, Marigold, RoundedCornerShape(4.dp)) else Modifier)
-                        .pointerInput(st.id, canvasSize) {
-                            detectTransformGestures { _, pan, zoom, rotation ->
-                                onSelectSticker(st.id)
-                                if (canvasSize.width > 0 && canvasSize.height > 0) {
-                                    onMoveSticker(st.id, pan.x / canvasSize.width.toFloat(), pan.y / canvasSize.height.toFloat())
-                                }
-                                if (abs(zoom - 1f) > 0.005f || abs(rotation) > 0.2f) {
-                                    onTransformSticker(st.id, zoom, rotation)
+                    LayerFrame(
+                        selected = isSelected,
+                        modifier = Modifier
+                            .wrapContentSize(unbounded = true)
+                            .offset { IntOffset(offsetX, offsetY) }
+                            .graphicsLayer { rotationZ = st.rotationDeg }
+                            .pointerInput(st.id, canvasSize) {
+                                detectTransformGestures { _, pan, zoom, rotation ->
+                                    onSelectSticker(st.id)
+                                    if (canvasSize.width > 0 && canvasSize.height > 0) {
+                                        onMoveSticker(st.id, pan.x / canvasSize.width.toFloat(), pan.y / canvasSize.height.toFloat())
+                                    }
+                                    if (abs(zoom - 1f) > 0.005f || abs(rotation) > 0.2f) {
+                                        onTransformSticker(st.id, zoom, rotation)
+                                    }
                                 }
                             }
-                        }
-                        .clickable { onSelectSticker(st.id) }
-                ) {
-                    AsyncImage(model = st.uri, contentDescription = st.displayName, contentScale = ContentScale.FillWidth, modifier = Modifier.fillMaxWidth())
+                            .clickable { onSelectSticker(st.id) },
+                        onResizeStart = {
+                            startWidth = latest.widthFraction
+                            onLayerGestureStart()
+                        },
+                        onResize = { k -> onResizeSticker(latest.id, startWidth * k) }
+                    ) {
+                        AsyncImage(
+                            model = st.uri,
+                            contentDescription = st.displayName,
+                            contentScale = ContentScale.FillWidth,
+                            modifier = Modifier
+                                .width(stickerWidthDp.coerceAtLeast(12.dp))
+                                .alpha(st.opacity)
+                        )
+                    }
                 }
             }
 
-            // Multiple Draggable Text Layers
+            // Text layers, drawn at the size the export uses: the export's font size is in pixels of a
+            // 1080-pixel-tall frame, so the preview scales it to the preview's height.
             state.textLayers.forEach { overlay ->
-                val isSelected = state.selectedTextId == overlay.id
-                val parsedColor = remember(overlay.colorHex) { runCatching { Color(AndroidColor.parseColor(overlay.colorHex)) }.getOrDefault(Color.White) }
-                val fontFamily = remember(overlay.customFontPath) {
-                    val path = overlay.customFontPath
-                    if (!path.isNullOrBlank() && File(path).exists()) {
-                        runCatching { FontFamily(Typeface.createFromFile(File(path))) }.getOrDefault(FontFamily.Default)
-                    } else FontFamily.Default
-                }
-                val offsetX = ((overlay.normalizedX - 0.5f) * canvasSize.width).roundToInt()
-                val offsetY = ((overlay.normalizedY - 0.5f) * canvasSize.height).roundToInt()
+                key(overlay.id) {
+                    val isSelected = state.selectedTextId == overlay.id
+                    val parsedColor = remember(overlay.colorHex) { runCatching { Color(AndroidColor.parseColor(overlay.colorHex)) }.getOrDefault(Color.White) }
+                    val fontFamily = remember(overlay.customFontPath) {
+                        val path = overlay.customFontPath
+                        if (!path.isNullOrBlank() && File(path).exists()) {
+                            runCatching { FontFamily(Typeface.createFromFile(File(path))) }.getOrDefault(FontFamily.Default)
+                        } else FontFamily.Default
+                    }
+                    val offsetX = ((overlay.normalizedX - 0.5f) * canvasSize.width).roundToInt()
+                    val offsetY = ((overlay.normalizedY - 0.5f) * canvasSize.height).roundToInt()
+                    val previewH = canvasSize.height.toFloat()
+                    val fontSize = with(density) { (overlay.fontSizeSp * previewH / 1080f).coerceAtLeast(4f).toSp() }
+                    val boxPad = with(density) { (14f * previewH / state.exportSettings.targetHeight).toDp() }
+                    val latest by rememberUpdatedState(overlay)
+                    var startSize by remember { mutableIntStateOf(overlay.fontSizeSp) }
 
-                Box(
-                    modifier = Modifier
-                        .offset { IntOffset(offsetX, offsetY) }
-                        .then(if (isSelected) Modifier.border(2.dp, Marigold, RoundedCornerShape(6.dp)) else Modifier)
-                        .pointerInput(overlay.id, canvasSize) {
-                            detectDragGestures(onDragStart = { onSelectText(overlay.id) }) { change, dragAmount ->
-                                change.consume()
-                                if (canvasSize.width > 0 && canvasSize.height > 0) {
-                                    onMoveText(overlay.id, dragAmount.x / canvasSize.width.toFloat(), dragAmount.y / canvasSize.height.toFloat())
+                    LayerFrame(
+                        selected = isSelected,
+                        modifier = Modifier
+                            .wrapContentSize(unbounded = true)
+                            .offset { IntOffset(offsetX, offsetY) }
+                            .pointerInput(overlay.id, canvasSize) {
+                                detectDragGestures(onDragStart = { onSelectText(overlay.id); onLayerGestureStart() }) { change, dragAmount ->
+                                    change.consume()
+                                    if (canvasSize.width > 0 && canvasSize.height > 0) {
+                                        onMoveText(overlay.id, dragAmount.x / canvasSize.width.toFloat(), dragAmount.y / canvasSize.height.toFloat())
+                                    }
                                 }
                             }
-                        }
-                        .clickable { onSelectText(overlay.id) }
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(if (overlay.showBackgroundPill) Color.Black.copy(alpha = 0.58f) else Color.Transparent)
-                        .padding(horizontal = 10.dp, vertical = 5.dp)
-                ) {
-                    Text(
-                        text = overlay.text,
-                        color = parsedColor,
-                        fontFamily = fontFamily,
-                        fontSize = (overlay.fontSizeSp * 0.42f).sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                            .clickable { onSelectText(overlay.id) },
+                        onResizeStart = {
+                            startSize = latest.fontSizeSp
+                            onLayerGestureStart()
+                        },
+                        onResize = { k -> onResizeText(latest.id, (startSize * k).roundToInt()) }
+                    ) {
+                        Text(
+                            text = overlay.text,
+                            color = parsedColor,
+                            fontFamily = fontFamily,
+                            fontSize = fontSize,
+                            fontWeight = FontWeight.Bold,
+                            softWrap = false,
+                            maxLines = 1,
+                            modifier = Modifier
+                                .background(if (overlay.showBackgroundPill) Color.Black.copy(alpha = 0.55f) else Color.Transparent)
+                                .padding(if (overlay.showBackgroundPill) boxPad else 0.dp)
+                        )
+                    }
                 }
             }
         }
@@ -288,29 +323,84 @@ fun PreviewCanvas(
             )
         }
 
-        // Actions for the selected overlay or text.
-        if (hasSelectedLayer) {
-            Row(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 10.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(Dusk)
-                    .border(1.dp, Hairline, RoundedCornerShape(50))
-                    .padding(horizontal = 4.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                IconButton(onClick = onCenterSelected, modifier = Modifier.size(40.dp)) {
-                    Icon(Icons.Default.FilterCenterFocus, contentDescription = "Center layer", tint = Paper, modifier = Modifier.size(20.dp))
-                }
-                IconButton(onClick = onEditSelected, modifier = Modifier.size(40.dp)) {
-                    Icon(Icons.Default.Edit, contentDescription = "Edit layer", tint = Paper, modifier = Modifier.size(20.dp))
-                }
-                IconButton(onClick = onDeleteSelected, modifier = Modifier.size(40.dp)) {
-                    Icon(Icons.Default.DeleteOutline, contentDescription = "Delete layer", tint = Ember, modifier = Modifier.size(20.dp))
-                }
-            }
+    }
+}
+
+/**
+ * A text or overlay on the preview. When selected it gets an outline and a handle on each corner;
+ * dragging any corner away from the middle makes it bigger, towards the middle smaller.
+ * [onResize] gets the size factor since the drag started.
+ */
+@Composable
+private fun LayerFrame(
+    selected: Boolean,
+    modifier: Modifier,
+    onResizeStart: () -> Unit,
+    onResize: (Float) -> Unit,
+    content: @Composable () -> Unit
+) {
+    var frameSize by remember { mutableStateOf(IntSize.Zero) }
+    Box(modifier = modifier.onSizeChanged { frameSize = it }) {
+        Box(
+            modifier = Modifier
+                .padding(HandleSize / 2)
+                .then(if (selected) Modifier.border(1.5.dp, Marigold) else Modifier)
+        ) {
+            content()
         }
+        if (selected) {
+            CornerHandle(Alignment.TopStart, -1f, -1f, frameSize, onResizeStart, onResize)
+            CornerHandle(Alignment.TopEnd, 1f, -1f, frameSize, onResizeStart, onResize)
+            CornerHandle(Alignment.BottomStart, -1f, 1f, frameSize, onResizeStart, onResize)
+            CornerHandle(Alignment.BottomEnd, 1f, 1f, frameSize, onResizeStart, onResize)
+        }
+    }
+}
+
+private val HandleSize = 28.dp
+
+@Composable
+private fun BoxScope.CornerHandle(
+    corner: Alignment,
+    signX: Float,
+    signY: Float,
+    frameSize: IntSize,
+    onResizeStart: () -> Unit,
+    onResize: (Float) -> Unit
+) {
+    val start by rememberUpdatedState(onResizeStart)
+    val resize by rememberUpdatedState(onResize)
+    val frame by rememberUpdatedState(frameSize)
+    Box(
+        modifier = Modifier
+            .align(corner)
+            .size(HandleSize)
+            .pointerInput(Unit) {
+                var from = Offset.Zero
+                var moved = Offset.Zero
+                detectDragGestures(
+                    onDragStart = {
+                        // Where this corner sits, measured from the middle of the layer.
+                        val half = HandleSize.toPx() / 2f
+                        from = Offset(signX * (frame.width / 2f - half), signY * (frame.height / 2f - half))
+                        moved = Offset.Zero
+                        start()
+                    }
+                ) { change, drag ->
+                    change.consume()
+                    moved += drag
+                    val d0 = from.getDistance()
+                    if (d0 > 1f) resize(((from + moved).getDistance() / d0).coerceIn(0.05f, 20f))
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            Modifier
+                .size(14.dp)
+                .clip(CircleShape)
+                .background(Marigold)
+                .border(2.dp, Ink, CircleShape)
+        )
     }
 }

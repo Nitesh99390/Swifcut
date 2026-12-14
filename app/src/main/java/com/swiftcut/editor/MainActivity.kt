@@ -3,10 +3,13 @@ package com.swiftcut.editor
 import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color as AndroidColor
 import android.os.Build
+import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -26,6 +29,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -55,6 +59,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -62,7 +67,10 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.DefaultExtractorsFactory
 import com.swiftcut.editor.model.*
 import com.swiftcut.editor.ui.components.*
 import com.swiftcut.editor.ui.screens.AnimatedSplashOverlay
@@ -193,7 +201,6 @@ fun SwiftCutEditorScreen(
     var showFilterSheet by remember { mutableStateOf(false) }
     var showTextSheet by remember { mutableStateOf(false) }
     var showCanvasSheet by remember { mutableStateOf(false) }
-    var showTrimSheet by remember { mutableStateOf(false) }
     var showExportSheet by remember { mutableStateOf(false) }
     var showMediaChoiceDialog by remember { mutableStateOf(false) }
     var pendingVisualType by remember { mutableStateOf(VisualType.STATIC_IMAGE) }
@@ -212,46 +219,74 @@ fun SwiftCutEditorScreen(
         }
     }
 
+    fun keepAccess(uri: Uri) {
+        runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+    }
+
     val visualPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            keepAccess(uri)
             vm.selectVisualMedia(uri, pendingVisualType)
         }
     }
 
-    val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
-            runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-            vm.selectAudioMedia(uri)
+    // Pictures go in at the playhead; audio files go after the last audio part.
+    val picturesPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) {
+            uris.forEach { keepAccess(it) }
+            vm.addPictures(uris)
         }
     }
 
+    val audioPartsPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) {
+            uris.forEach { keepAccess(it) }
+            vm.addAudioParts(uris)
+        }
+    }
+
+    var replaceTargetId by remember { mutableStateOf<String?>(null) }
+    val replacePicturePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val id = replaceTargetId
+        if (uri != null && id != null) {
+            keepAccess(uri)
+            vm.replacePicture(id, uri)
+        }
+    }
+    val replaceAudioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val id = replaceTargetId
+        if (uri != null && id != null) {
+            keepAccess(uri)
+            vm.replaceAudioPart(id, uri)
+        }
+    }
+    val addPictures = { picturesPicker.launch(arrayOf("image/*")) }
+    val addAudio = { audioPartsPicker.launch(arrayOf("audio/*")) }
+
     val chapterAudioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) {
-            uris.forEach { uri -> runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } }
+            uris.forEach { keepAccess(it) }
             vm.addChapterFiles(uris)
         }
     }
 
     val batchAudioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) {
-            uris.forEach { uri ->
-                runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-            }
+            uris.forEach { keepAccess(it) }
             vm.addBatchAudioFiles(uris)
         }
     }
 
     val bgmPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            keepAccess(uri)
             vm.selectBgmAudio(uri)
         }
     }
 
     val stickerPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            keepAccess(uri)
             vm.addSticker(uri)
         }
     }
@@ -260,17 +295,17 @@ fun SwiftCutEditorScreen(
         if (uri != null) vm.importCustomFontForSelectedText(uri)
     }
 
-    val exoPlayer = remember { ExoPlayer.Builder(context).build() }
+    val exoPlayer = remember { buildPreviewPlayer(context) }
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
-            override fun onIsPlayingChanged(isPlaying: Boolean) {
-                vm.setPlaying(isPlaying)
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                vm.setPlaying(playWhenReady)
             }
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) {
-                    vm.setPlaying(false)
+                    exoPlayer.pause()
                     vm.updatePlayhead(0L)
-                    exoPlayer.seekTo(0L)
+                    exoPlayer.seekTo(0, 0L)
                 }
             }
         }
@@ -281,37 +316,107 @@ fun SwiftCutEditorScreen(
         }
     }
 
-    LaunchedEffect(state.visualClip?.uri, state.audioClip?.uri) {
-        val previewUri = when (state.visualClip?.type) {
-            VisualType.STANDARD_VIDEO, VisualType.LOOP_VIDEO -> state.visualClip?.uri
-            else -> state.audioClip?.uri
-        }
-        if (previewUri != null) {
-            exoPlayer.repeatMode = if (state.visualClip?.type == VisualType.LOOP_VIDEO) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
-            exoPlayer.setMediaItem(MediaItem.fromUri(previewUri))
+    // A video project previews the video. Otherwise the player holds every audio part in order,
+    // each clipped to the part's range, so the timeline's time maps onto (part, position in part).
+    val playsVideo = state.visualClip?.type == VisualType.LOOP_VIDEO || state.visualClip?.type == VisualType.STANDARD_VIDEO
+    val audioKey = state.audioParts.map { Triple(it.uri, it.trimStartMs, it.trimEndMs) }
+    LaunchedEffect(state.visualClip?.uri, playsVideo, audioKey) {
+        val visual = state.visualClip
+        val parts = state.audioParts
+        if (playsVideo && visual != null) {
+            exoPlayer.repeatMode = if (visual.type == VisualType.LOOP_VIDEO) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+            exoPlayer.setMediaItem(MediaItem.fromUri(visual.uri))
             exoPlayer.prepare()
+        } else if (parts.isNotEmpty()) {
+            val items = parts.map { part ->
+                val clip = MediaItem.ClippingConfiguration.Builder()
+                    .setStartPositionMs(part.trimStartMs)
+                    .apply { if (part.trimEndMs < part.durationMs) setEndPositionMs(part.trimEndMs) }
+                    .build()
+                MediaItem.Builder().setUri(part.uri).setClippingConfiguration(clip).build()
+            }
+            val (index, offset) = playerPositionFor(state, state.playheadMs)
+            exoPlayer.repeatMode = Player.REPEAT_MODE_OFF
+            exoPlayer.setMediaItems(items, index, offset)
+            exoPlayer.prepare()
+        } else {
+            exoPlayer.stop()
+            exoPlayer.clearMediaItems()
         }
     }
 
-    LaunchedEffect(state.isPlaying) {
-        while (state.isPlaying) {
-            vm.updatePlayhead(exoPlayer.currentPosition)
-            delay(200L)
+    fun seekPreview(ms: Long) {
+        vm.updatePlayhead(ms)
+        if (playsVideo) {
+            exoPlayer.seekTo(ms)
+        } else if (state.audioParts.isNotEmpty()) {
+            val (index, offset) = playerPositionFor(state, ms)
+            exoPlayer.seekTo(index, offset)
         }
     }
+
+    // Move the playhead while playing. Pictures with no audio play on a clock of their own.
+    LaunchedEffect(state.isPlaying) {
+        var lastTick = SystemClock.uptimeMillis()
+        while (state.isPlaying) {
+            val st = state
+            val now = SystemClock.uptimeMillis()
+            if (st.visualClip?.type == VisualType.STATIC_IMAGE && st.audioParts.isEmpty()) {
+                val next = st.playheadMs + (now - lastTick)
+                if (next >= st.totalDurationMs) {
+                    exoPlayer.pause()
+                    vm.setPlaying(false)
+                    vm.updatePlayhead(0L)
+                } else {
+                    vm.updatePlayhead(next)
+                }
+            } else if (st.visualClip?.type == VisualType.LOOP_VIDEO || st.visualClip?.type == VisualType.STANDARD_VIDEO) {
+                vm.updatePlayhead(exoPlayer.currentPosition)
+            } else {
+                val start = st.audioSpans.getOrNull(exoPlayer.currentMediaItemIndex)?.startMs ?: 0L
+                vm.updatePlayhead(start + exoPlayer.currentPosition)
+            }
+            lastTick = now
+            delay(40L)
+        }
+    }
+
+    // What is selected on the timeline. It is dropped when the clip is gone (deleted, undone).
+    var selection by remember { mutableStateOf<ClipSelection?>(null) }
+    val activeSelection = when (val sel = selection) {
+        is ClipSelection.Picture -> sel.takeIf { state.pictures.any { it.id == sel.id } }
+        is ClipSelection.Video -> sel.takeIf { state.pictures.isEmpty() && state.visualClip?.id == sel.id }
+        is ClipSelection.Audio -> sel.takeIf { state.audioParts.any { it.id == sel.id } }
+        null -> null
+    }
+    fun selectClip(sel: ClipSelection?) {
+        selection = sel
+        if (sel != null) {
+            vm.selectSticker(null)
+            vm.selectTextLayer(null)
+        }
+    }
+    var trimTarget by remember { mutableStateOf<String?>(null) }
+    var durationFor by remember { mutableStateOf<String?>(null) }
 
     val projectName = remember(state.audioClip?.displayName, state.visualClip?.displayName) {
         val raw = state.audioClip?.displayName ?: state.visualClip?.displayName
         raw?.let { if (it.contains('.')) it.substringBeforeLast('.') else it } ?: "New project"
     }
     val projectKind = run {
+        val pictures = state.pictures.size
         val visual = when (state.visualClip?.type) {
-            VisualType.STATIC_IMAGE -> "Image"
+            VisualType.STATIC_IMAGE -> if (pictures == 1) "1 picture" else "$pictures pictures"
             VisualType.LOOP_VIDEO -> "Loop video"
             VisualType.STANDARD_VIDEO -> "Video"
             null -> null
         }
-        val parts = listOfNotNull(visual, if (state.audioClip != null) "audio" else null)
+        val audio = when (val n = state.audioParts.size) {
+            0 -> null
+            1 -> "audio"
+            else -> "$n audio parts"
+        }
+        val parts = listOfNotNull(visual, audio)
         val what = if (parts.isEmpty()) "Nothing added yet" else parts.joinToString(" + ")
         "$what, ${state.exportSettings.aspectRatio.label}"
     }
@@ -340,57 +445,55 @@ fun SwiftCutEditorScreen(
                 state = state,
                 exoPlayer = exoPlayer,
                 onAddMediaClick = { showMediaChoiceDialog = true },
-                onSelectSticker = { vm.selectSticker(it) },
+                onSelectSticker = { id ->
+                    vm.selectSticker(id)
+                    if (id != null) selection = null
+                },
                 onMoveSticker = { id, dx, dy -> vm.moveSticker(id, dx, dy) },
                 onTransformSticker = { id, z, r -> vm.transformSticker(id, z, r) },
-                onSelectText = { vm.selectTextLayer(it) },
+                onSelectText = { id ->
+                    vm.selectTextLayer(id)
+                    if (id != null) selection = null
+                },
                 onMoveText = { id, dx, dy -> vm.moveTextLayer(id, dx, dy) },
-                onCenterSelected = {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    vm.centerSelectedLayer()
+                onResizeText = { id, size -> vm.resizeTextLayer(id, size) },
+                onResizeSticker = { id, w ->
+                    val st = state.stickers.find { it.id == id }
+                    if (st != null) vm.updateStickerStyle(id, w, st.opacity)
                 },
-                onEditSelected = {
-                    if (state.selectedStickerId != null) showStickerSheet = true
-                    else if (state.selectedTextId != null) showTextSheet = true
-                },
-                onDeleteSelected = {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    vm.deleteSelectedLayer()
-                },
+                onLayerGestureStart = { vm.beginEditGesture() },
                 isFullscreen = isFullscreen,
                 onToggleFullscreen = { isFullscreen = !isFullscreen },
                 modifier = Modifier.weight(1f)
             )
 
-            // Transport: start, back 10 s, play, still frame, audio.
+            // Transport: start, back 10 s, play, still frame, sound.
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(76.dp)
+                    .height(68.dp)
                     .padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    IconButton(onClick = { vm.updatePlayhead(0L); exoPlayer.seekTo(0L) }, modifier = Modifier.size(44.dp)) {
+                    IconButton(onClick = { seekPreview(0L) }, modifier = Modifier.size(44.dp)) {
                         Icon(Icons.Default.SkipPrevious, contentDescription = "Go to start", tint = Paper, modifier = Modifier.size(24.dp))
                     }
-                    IconButton(onClick = {
-                        val t = (state.playheadMs - 10_000L).coerceAtLeast(0L)
-                        vm.updatePlayhead(t); exoPlayer.seekTo(t)
-                    }, modifier = Modifier.size(44.dp)) {
+                    IconButton(onClick = { seekPreview((state.playheadMs - 10_000L).coerceAtLeast(0L)) }, modifier = Modifier.size(44.dp)) {
                         Icon(Icons.Default.Replay10, contentDescription = "Back 10 seconds", tint = Mist, modifier = Modifier.size(24.dp))
                     }
                 }
 
                 Box(
                     modifier = Modifier
-                        .size(60.dp)
+                        .size(56.dp)
                         .clip(CircleShape)
                         .background(Marigold)
                         .bounceClick(0.92f) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             val nextPlay = !state.isPlaying
+                            if (nextPlay && state.playheadMs >= state.totalDurationMs - 200L) seekPreview(0L)
                             vm.setPlaying(nextPlay)
                             if (nextPlay) exoPlayer.play() else exoPlayer.pause()
                         }
@@ -406,11 +509,11 @@ fun SwiftCutEditorScreen(
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    IconButton(onClick = { seekPreview((state.playheadMs + 10_000L).coerceAtMost(state.totalDurationMs)) }, modifier = Modifier.size(44.dp)) {
+                        Icon(Icons.Default.Forward10, contentDescription = "Forward 10 seconds", tint = Mist, modifier = Modifier.size(24.dp))
+                    }
                     IconButton(onClick = { vm.exportThumbnailSnapshot() }, modifier = Modifier.size(44.dp)) {
                         Icon(Icons.Outlined.PhotoCamera, contentDescription = "Save a still frame", tint = Paper, modifier = Modifier.size(22.dp))
-                    }
-                    IconButton(onClick = { showAudioStudioSheet = true }, modifier = Modifier.size(44.dp)) {
-                        Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = "Audio", tint = Paper, modifier = Modifier.size(22.dp))
                     }
                 }
             }
@@ -418,35 +521,200 @@ fun SwiftCutEditorScreen(
             if (!isFullscreen) {
                 MultiTrackTimeline(
                     state = state,
-                    onSeek = { ms -> vm.updatePlayhead(ms); exoPlayer.seekTo(ms) },
-                    onQuickAddClick = { showMediaChoiceDialog = true }
+                    selection = activeSelection,
+                    onScrubStart = {
+                        if (state.isPlaying) {
+                            exoPlayer.pause()
+                            vm.setPlaying(false)
+                        }
+                    },
+                    onScrub = { ms -> vm.updatePlayhead(ms) },
+                    onSeek = { ms -> seekPreview(ms) },
+                    onSelect = { sel ->
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        selectClip(sel)
+                    },
+                    onAddMedia = { showMediaChoiceDialog = true },
+                    onAddPicture = addPictures,
+                    onAddAudio = addAudio,
+                    onOpenOverlays = { selectClip(null); showStickerSheet = true },
+                    onOpenText = { selectClip(null); showTextSheet = true },
+                    onResizePictureStart = { vm.beginEditGesture() },
+                    onResizePicture = { id, ms -> vm.setPictureDuration(id, ms) }
                 )
 
-                // Tool dock. Items are 60 dp wide so the last one is cut off, which shows the row scrolls.
+                // Bottom bar: the tools, or the actions for what is selected.
+                val selectedText = state.textLayers.find { it.id == state.selectedTextId }
+                val selectedSticker = state.stickers.find { it.id == state.selectedStickerId }
+                val barKey = when {
+                    selectedText != null -> "text"
+                    selectedSticker != null -> "overlay"
+                    activeSelection is ClipSelection.Picture -> "picture"
+                    activeSelection is ClipSelection.Video -> "video"
+                    activeSelection is ClipSelection.Audio -> "audio"
+                    else -> "tools"
+                }
                 Column(Modifier.fillMaxWidth().background(Night)) {
                     HorizontalDivider(color = Hairline, thickness = 1.dp)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(88.dp)
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        DockButton(Icons.Outlined.Title, "Text", state.textLayers.size) { showTextSheet = true }
-                        DockButton(Icons.Outlined.Layers, "Overlay", state.stickers.size) { showStickerSheet = true }
-                        DockButton(Icons.Outlined.MusicNote, "Audio") { audioPicker.launch(arrayOf("audio/*")) }
-                        DockButton(Icons.Outlined.AspectRatio, "Canvas") { showCanvasSheet = true }
-                        DockButton(Icons.Outlined.WaterDrop, "Filter") { showFilterSheet = true }
-                        DockButton(Icons.Outlined.ContentCut, "Trim") { showTrimSheet = true }
-                        DockButton(Icons.Default.MergeType, "Join", state.chapterQueue.size) { showChaptersSheet = true }
-                        DockButton(Icons.Default.QueueMusic, "Batch", state.batchQueue.size) { showBatchSheet = true }
-                        DockButton(Icons.Outlined.BookmarkBorder, "Templates") { showTemplatesSheet = true }
+                    Crossfade(targetState = barKey, animationSpec = tween(160), label = "bottom_bar") { key ->
+                        when (key) {
+                            "text" -> ActionBar(
+                                caption = "Text selected. Drag it to move, drag a corner to resize.",
+                                onDone = { vm.selectTextLayer(null) }
+                            ) {
+                                val t = state.textLayers.find { it.id == state.selectedTextId }
+                                DockButton(Icons.Default.Edit, "Edit") { showTextSheet = true }
+                                DockButton(Icons.Default.Add, "Bigger") { t?.let { vm.beginEditGesture(); vm.resizeTextLayer(it.id, (it.fontSizeSp * 1.15f).toInt() + 1) } }
+                                DockButton(Icons.Default.Remove, "Smaller") { t?.let { vm.beginEditGesture(); vm.resizeTextLayer(it.id, (it.fontSizeSp / 1.15f).toInt()) } }
+                                DockButton(Icons.Default.FilterCenterFocus, "Center") {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    vm.beginEditGesture(); vm.centerSelectedLayer()
+                                }
+                                DockButton(Icons.Default.DeleteOutline, "Delete", tint = Ember) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    t?.let { vm.removeTextLayer(it.id) }
+                                    vm.selectTextLayer(null)
+                                }
+                            }
+                            "overlay" -> ActionBar(
+                                caption = "Overlay selected. Drag it to move, drag a corner to resize.",
+                                onDone = { vm.selectSticker(null) }
+                            ) {
+                                val o = state.stickers.find { it.id == state.selectedStickerId }
+                                DockButton(Icons.Default.Tune, "Adjust") { showStickerSheet = true }
+                                DockButton(Icons.Default.Add, "Bigger") { o?.let { vm.beginEditGesture(); vm.updateStickerStyle(it.id, it.widthFraction * 1.15f, it.opacity) } }
+                                DockButton(Icons.Default.Remove, "Smaller") { o?.let { vm.beginEditGesture(); vm.updateStickerStyle(it.id, it.widthFraction / 1.15f, it.opacity) } }
+                                DockButton(Icons.Default.FilterCenterFocus, "Center") {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    vm.beginEditGesture(); vm.centerSelectedLayer()
+                                }
+                                DockButton(Icons.Default.DeleteOutline, "Delete", tint = Ember) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    o?.let { vm.removeSticker(it.id) }
+                                    vm.selectSticker(null)
+                                }
+                            }
+                            "picture" -> {
+                                val spans = state.pictureSpans
+                                val i = spans.indexOfFirst { it.item.id == (activeSelection as? ClipSelection.Picture)?.id }
+                                val span = spans.getOrNull(i)
+                                val fillsToEnd = i == spans.lastIndex && state.audioDurationMs > 0L
+                                val caption = when {
+                                    span == null -> ""
+                                    fillsToEnd -> "Picture ${i + 1} of ${spans.size}. The last picture stays until the audio ends."
+                                    span.lengthMs == 0L -> "Picture ${i + 1} of ${spans.size}. It starts after the audio ends, so it is left out."
+                                    else -> "Picture ${i + 1} of ${spans.size}, on screen for ${formatClock(span.lengthMs)}. Drag its right edge to change."
+                                }
+                                ActionBar(caption = caption, onDone = { selectClip(null) }) {
+                                    DockButton(Icons.Default.SwapHoriz, "Replace") {
+                                        replaceTargetId = span?.item?.id
+                                        replacePicturePicker.launch(arrayOf("image/*"))
+                                    }
+                                    DockButton(Icons.Default.Timer, "Duration", enabled = !fillsToEnd) { durationFor = span?.item?.id }
+                                    DockButton(Icons.Default.AddPhotoAlternate, "Add more") { addPictures() }
+                                    DockButton(Icons.Default.DeleteOutline, "Delete", tint = Ember) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        span?.let { vm.deletePicture(it.item.id) }
+                                        selectClip(null)
+                                    }
+                                }
+                            }
+                            "video" -> {
+                                val v = state.visualClip
+                                val isLoop = v?.type == VisualType.LOOP_VIDEO
+                                ActionBar(
+                                    caption = if (isLoop) "Loop video. It repeats until the audio ends." else "Video. Trim cuts it without re-encoding.",
+                                    onDone = { selectClip(null) }
+                                ) {
+                                    DockButton(Icons.Default.SwapHoriz, "Replace") {
+                                        pendingVisualType = v?.type ?: VisualType.LOOP_VIDEO
+                                        visualPicker.launch(arrayOf("video/*"))
+                                    }
+                                    if (!isLoop) DockButton(Icons.Default.ContentCut, "Trim") { trimTarget = TRIM_VIDEO }
+                                    DockButton(Icons.Default.DeleteOutline, "Delete", tint = Ember) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        vm.removeVisual()
+                                        selectClip(null)
+                                    }
+                                }
+                            }
+                            "audio" -> {
+                                val spans = state.audioSpans
+                                val i = spans.indexOfFirst { it.item.id == (activeSelection as? ClipSelection.Audio)?.id }
+                                val span = spans.getOrNull(i)
+                                val canSplit = span != null && state.playheadMs - span.startMs >= 500L && span.endMs - state.playheadMs >= 500L
+                                val caption = if (span == null) "" else
+                                    "Audio ${i + 1} of ${spans.size}, ${formatClock(span.lengthMs)} long. " +
+                                        if (canSplit) "Split cuts it at the playhead." else "Move the playhead onto it to split it."
+                                ActionBar(caption = caption, onDone = { selectClip(null) }) {
+                                    DockButton(Icons.Default.ContentCut, "Split", enabled = canSplit) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        vm.splitAudioAt(state.playheadMs)
+                                    }
+                                    DockButton(Icons.Default.Crop, "Trim") { trimTarget = span?.item?.id }
+                                    DockButton(Icons.Default.SwapHoriz, "Replace") {
+                                        replaceTargetId = span?.item?.id
+                                        replaceAudioPicker.launch(arrayOf("audio/*"))
+                                    }
+                                    DockButton(Icons.Default.LibraryMusic, "Add more") { addAudio() }
+                                    DockButton(Icons.AutoMirrored.Filled.VolumeUp, "Sound") { showAudioStudioSheet = true }
+                                    DockButton(Icons.Default.DeleteOutline, "Delete", tint = Ember) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        span?.let { vm.deleteAudioPart(it.item.id) }
+                                        selectClip(null)
+                                    }
+                                }
+                            }
+                            else -> Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(88.dp)
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                // Items are 62 dp wide so the last one is cut off, which shows the row scrolls.
+                                DockButton(Icons.Default.AddPhotoAlternate, "Pictures", state.pictures.size) { addPictures() }
+                                DockButton(Icons.Default.LibraryMusic, "Audio", state.audioParts.size) { addAudio() }
+                                DockButton(Icons.Default.ContentCut, "Split") {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    if (state.audioParts.isEmpty()) {
+                                        Toast.makeText(context, "Add audio first, then split it at the playhead", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        vm.splitAudioAt(state.playheadMs)
+                                    }
+                                }
+                                DockButton(Icons.Outlined.Title, "Text", state.textLayers.size) { showTextSheet = true }
+                                DockButton(Icons.Outlined.Layers, "Overlay", state.stickers.size) { showStickerSheet = true }
+                                DockButton(Icons.AutoMirrored.Filled.VolumeUp, "Sound") { showAudioStudioSheet = true }
+                                DockButton(Icons.Outlined.AspectRatio, "Canvas") { showCanvasSheet = true }
+                                DockButton(Icons.Outlined.WaterDrop, "Filter") { showFilterSheet = true }
+                                if (state.visualClip?.type == VisualType.STANDARD_VIDEO) {
+                                    DockButton(Icons.Outlined.ContentCut, "Trim") { trimTarget = TRIM_VIDEO }
+                                }
+                                DockButton(Icons.Default.MergeType, "Join", state.chapterQueue.size) { showChaptersSheet = true }
+                                DockButton(Icons.Default.QueueMusic, "Batch", state.batchQueue.size) { showBatchSheet = true }
+                                DockButton(Icons.Outlined.BookmarkBorder, "Templates") { showTemplatesSheet = true }
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+
+    val durationPicture = durationFor?.let { id -> state.pictures.find { it.id == id } }
+    if (durationPicture != null) {
+        PictureDurationDialog(
+            currentMs = durationPicture.durationMs,
+            onDismiss = { durationFor = null },
+            onSet = { ms ->
+                vm.beginEditGesture()
+                vm.setPictureDuration(durationPicture.id, ms)
+                durationFor = null
+            }
+        )
     }
 
     // Chapter joiner: many audio files into one video, with YouTube chapter times.
@@ -574,9 +842,17 @@ fun SwiftCutEditorScreen(
         MediaSourcePickerDialog(
             onDismiss = { showMediaChoiceDialog = false },
             onPickType = { type ->
-                pendingVisualType = type
                 showMediaChoiceDialog = false
-                visualPicker.launch(arrayOf(if (type == VisualType.STATIC_IMAGE) "image/*" else "video/*"))
+                if (type == VisualType.STATIC_IMAGE) {
+                    addPictures()
+                } else {
+                    pendingVisualType = type
+                    visualPicker.launch(arrayOf("video/*"))
+                }
+            },
+            onPickAudio = {
+                showMediaChoiceDialog = false
+                addAudio()
             }
         )
     }
@@ -642,7 +918,12 @@ fun SwiftCutEditorScreen(
         var bgmVol by remember(state.bgmClip?.volume) { mutableFloatStateOf(state.bgmClip?.volume ?: 0.15f) }
 
         LongPlaySheet(onDismissRequest = { showAudioStudioSheet = false }) {
-            SheetTitle("Audio")
+            SheetTitle("Sound")
+            Text(
+                "Volume, fades and music make the export slower, because the audio has to be re-encoded. Leave them as they are for the fastest export.",
+                style = SwiftType.BodySmall,
+                color = Mist
+            )
             Column {
                 ValueLabel("Voice volume", "${(mainVol * 100).toInt()}%")
                 Slider(value = mainVol, onValueChange = { mainVol = it }, valueRange = 0.5f..2.0f, colors = longPlaySliderColors())
@@ -697,7 +978,7 @@ fun SwiftCutEditorScreen(
                 PillButton(text = "Add GIF or PNG", icon = Icons.Default.Add, onClick = { stickerPicker.launch(arrayOf("image/gif", "image/png", "image/webp", "image/*")) })
             }
             if (state.stickers.isEmpty()) {
-                EmptyListNote("Add a GIF, logo or PNG to place it over your video. Drag it on the preview to move it, pinch to resize.")
+                EmptyListNote("Add a GIF, logo or PNG to place it over your video. Drag it on the preview to move it, drag a corner to resize.")
             } else {
                 Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     state.stickers.forEach { st ->
@@ -707,7 +988,7 @@ fun SwiftCutEditorScreen(
                 if (selected != null) {
                     Column {
                         ValueLabel("Size", "${(selected.widthFraction * 100).toInt()}%")
-                        Slider(value = selected.widthFraction, onValueChange = { vm.updateStickerStyle(selected.id, it, selected.opacity) }, valueRange = 0.10f..0.75f, colors = longPlaySliderColors())
+                        Slider(value = selected.widthFraction, onValueChange = { vm.updateStickerStyle(selected.id, it, selected.opacity) }, valueRange = 0.05f..0.95f, colors = longPlaySliderColors())
                     }
                     Column {
                         ValueLabel("Opacity", "${(selected.opacity * 100).toInt()}%")
@@ -841,7 +1122,7 @@ fun SwiftCutEditorScreen(
             }
             Column {
                 ValueLabel("Size", "${fontSize.toInt()} px")
-                Slider(value = fontSize, onValueChange = { fontSize = it }, valueRange = 24f..88f, colors = longPlaySliderColors())
+                Slider(value = fontSize, onValueChange = { fontSize = it }, valueRange = 12f..240f, colors = longPlaySliderColors())
             }
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                 if (editingId != null) {
@@ -856,30 +1137,42 @@ fun SwiftCutEditorScreen(
         }
     }
 
-    // Trim without re-encoding.
-    if (showTrimSheet) {
-        val maxDur = (state.audioClip?.durationMs ?: state.visualClip?.durationMs ?: 10_000L).coerceAtLeast(1000L)
-        val curStart = state.audioClip?.trimStartMs ?: state.visualClip?.trimStartMs ?: 0L
-        val curEnd = state.audioClip?.trimEndMs ?: state.visualClip?.trimEndMs ?: maxDur
-        var sliderRange by remember(maxDur, curStart, curEnd) { mutableStateOf(curStart.toFloat()..curEnd.toFloat()) }
+    // Trim an audio part or the video, without re-encoding.
+    trimTarget?.let { target ->
+        val part = state.audioParts.find { it.id == target }
+        val video = state.visualClip?.takeIf { target == TRIM_VIDEO && it.type == VisualType.STANDARD_VIDEO }
+        if (part != null || video != null) {
+            val maxDur = (part?.durationMs ?: video?.durationMs ?: 10_000L).coerceAtLeast(1000L)
+            val curStart = part?.trimStartMs ?: video?.trimStartMs ?: 0L
+            val curEnd = part?.trimEndMs ?: video?.trimEndMs ?: maxDur
+            var sliderRange by remember(target, maxDur, curStart, curEnd) { mutableStateOf(curStart.toFloat()..curEnd.toFloat()) }
 
-        LongPlaySheet(onDismissRequest = { showTrimSheet = false }) {
-            SheetTitle("Trim")
-            Text("Cuts without re-encoding, so applying it is instant.", style = SwiftType.BodySmall, color = Mist)
-            FactsCard(
-                facts = listOf(
-                    "Start" to formatClock(sliderRange.start.toLong()),
-                    "End" to formatClock(sliderRange.endInclusive.toLong()),
-                    "Length" to formatClock((sliderRange.endInclusive - sliderRange.start).toLong())
-                ),
-                color = Night
-            )
-            RangeSlider(value = sliderRange, onValueChange = { sliderRange = it }, valueRange = 0f..maxDur.toFloat(), colors = longPlaySliderColors())
-            PrimaryButton(
-                text = "Apply trim",
-                onClick = { vm.updateTrimRange(sliderRange.start.toLong(), sliderRange.endInclusive.toLong()); showTrimSheet = false },
-                modifier = Modifier.fillMaxWidth()
-            )
+            LongPlaySheet(onDismissRequest = { trimTarget = null }) {
+                SheetTitle(if (part != null) "Trim audio" else "Trim video")
+                Text(
+                    (part?.displayName?.let { "$it. " } ?: "") + "Drag the two handles to keep only the part you want. Nothing is re-encoded, so it stays fast.",
+                    style = SwiftType.BodySmall,
+                    color = Mist
+                )
+                FactsCard(
+                    facts = listOf(
+                        "Start" to formatClock(sliderRange.start.toLong()),
+                        "End" to formatClock(sliderRange.endInclusive.toLong()),
+                        "Length" to formatClock((sliderRange.endInclusive - sliderRange.start).toLong())
+                    ),
+                    color = Night
+                )
+                RangeSlider(value = sliderRange, onValueChange = { sliderRange = it }, valueRange = 0f..maxDur.toFloat(), colors = longPlaySliderColors())
+                PrimaryButton(
+                    text = "Apply trim",
+                    onClick = {
+                        if (part != null) vm.trimAudioPart(part.id, sliderRange.start.toLong(), sliderRange.endInclusive.toLong())
+                        else vm.updateTrimRange(sliderRange.start.toLong(), sliderRange.endInclusive.toLong())
+                        trimTarget = null
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
         }
     }
 
@@ -889,15 +1182,23 @@ fun SwiftCutEditorScreen(
         LongPlaySheet(onDismissRequest = { showExportSheet = false }) {
             SheetTitle("Export")
 
-            val audioPart = if (state.needsAudioProcessing) "your audio is mixed once with your volume and music settings" else "your audio is copied as it is"
+            val parts = state.audioParts.size
+            val audioLine = when {
+                state.needsAudioProcessing -> "The audio is re-encoded once for your volume, fade or music settings. This is the slowest step."
+                parts > 1 -> "Your $parts audio parts are joined and copied as they are."
+                else -> "The audio is copied as it is."
+            }
             val (modeTitle, modeBody) = when (state.visualClip?.type) {
                 VisualType.STANDARD_VIDEO -> "Lossless cut" to "The video is cut without re-encoding, so it is quick. Overlays, text and filters are left out of this kind of export."
-                VisualType.LOOP_VIDEO -> "Fast mode" to "Your clip is looped without re-encoding, and $audioPart. A 10-hour video takes minutes, not hours."
+                VisualType.LOOP_VIDEO -> "Fast mode" to "Your clip is looped without re-encoding. $audioLine"
                 VisualType.STATIC_IMAGE -> "Fast mode" to (
-                    if (state.hasAnimatedVisuals) "A short animated loop is drawn once and repeated, and $audioPart. A 10-hour video takes minutes, not hours."
-                    else "The picture is drawn once and looped, and $audioPart. A 10-hour video takes minutes, not hours."
+                    when {
+                        state.pictures.size > 1 -> "Each picture is drawn once and repeated for its time, so a 10-hour video takes minutes. "
+                        state.hasAnimatedVisuals -> "A short animated loop is drawn once and repeated, so a 10-hour video takes minutes. "
+                        else -> "The picture is drawn once and looped, so a 10-hour video takes minutes. "
+                    } + audioLine
                     )
-                null -> "Nothing to export yet" to "Add a cover image or a video first. Tap Add media under the preview."
+                null -> "Nothing to export yet" to "Add pictures or a video first. Tap Add media under the preview."
             }
             CardSurface(color = Night, modifier = Modifier.fillMaxWidth()) {
                 Row(
@@ -1020,26 +1321,157 @@ private fun EditorTopBar(
 }
 
 @Composable
-private fun DockButton(icon: ImageVector, label: String, count: Int = 0, onClick: () -> Unit) {
+private fun DockButton(
+    icon: ImageVector,
+    label: String,
+    count: Int = 0,
+    enabled: Boolean = true,
+    tint: Color = Paper,
+    onClick: () -> Unit
+) {
     val text = if (count > 0) "$label $count" else label
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
         modifier = Modifier
-            .width(60.dp)
+            .width(62.dp)
             .height(64.dp)
             .clip(RoundedCornerShape(14.dp))
-            .clickable(onClick = onClick, onClickLabel = label)
+            .clickable(enabled = enabled, onClick = onClick, onClickLabel = label)
     ) {
-        Icon(icon, contentDescription = null, tint = Paper, modifier = Modifier.size(24.dp))
+        Icon(icon, contentDescription = null, tint = if (enabled) tint else Groove, modifier = Modifier.size(24.dp))
         Text(
             text,
             style = SwiftType.Caption.copy(fontFeatureSettings = "tnum"),
-            color = if (count > 0) Marigold else Mist,
+            color = when {
+                !enabled -> Groove
+                tint != Paper -> tint
+                count > 0 -> Marigold
+                else -> Mist
+            },
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
     }
+}
+
+/** Actions for what is selected: a line saying what it is, then Done and the action buttons. */
+@Composable
+private fun ActionBar(caption: String, onDone: () -> Unit, actions: @Composable RowScope.() -> Unit) {
+    Column(Modifier.fillMaxWidth().height(88.dp)) {
+        Text(
+            caption,
+            style = SwiftType.Caption,
+            color = Mist,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 6.dp)
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
+                modifier = Modifier
+                    .width(62.dp)
+                    .height(64.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable(onClick = onDone, onClickLabel = "Done")
+            ) {
+                Box(Modifier.size(30.dp).clip(CircleShape).background(Marigold), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Default.Check, contentDescription = null, tint = Ink, modifier = Modifier.size(20.dp))
+                }
+                Text("Done", style = SwiftType.Caption, color = Paper)
+            }
+            Box(Modifier.width(1.dp).height(40.dp).background(Hairline))
+            actions()
+        }
+    }
+}
+
+/** How long a picture stays on screen, in hours, minutes and seconds, with quick picks. */
+@Composable
+private fun PictureDurationDialog(currentMs: Long, onDismiss: () -> Unit, onSet: (Long) -> Unit) {
+    val totalSec = currentMs / 1000L
+    var hours by remember { mutableStateOf((totalSec / 3600).toString()) }
+    var minutes by remember { mutableStateOf(((totalSec % 3600) / 60).toString()) }
+    var seconds by remember { mutableStateOf((totalSec % 60).toString()) }
+    val chosenMs = ((hours.toLongOrNull() ?: 0L) * 3600L + (minutes.toLongOrNull() ?: 0L) * 60L + (seconds.toLongOrNull() ?: 0L)) * 1000L
+    fun setFrom(ms: Long) {
+        val sec = ms / 1000L
+        hours = (sec / 3600).toString(); minutes = ((sec % 3600) / 60).toString(); seconds = (sec % 60).toString()
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Dusk,
+        shape = RoundedCornerShape(28.dp),
+        title = { Text("Show this picture for", style = SwiftType.Title.copy(fontSize = 20.sp), color = Paper) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    listOf("Hours" to hours, "Minutes" to minutes, "Seconds" to seconds).forEachIndexed { i, (label, value) ->
+                        OutlinedTextField(
+                            value = value,
+                            onValueChange = { v ->
+                                val digits = v.filter { it.isDigit() }.take(if (i == 0) 2 else 3)
+                                when (i) { 0 -> hours = digits; 1 -> minutes = digits; else -> seconds = digits }
+                            },
+                            label = { Text(label) },
+                            singleLine = true,
+                            textStyle = SwiftType.Body.copy(fontFeatureSettings = "tnum"),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            shape = FieldShape,
+                            colors = longPlayFieldColors(),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(10_000L to "10 s", 30_000L to "30 s", 60_000L to "1 min", 5 * 60_000L to "5 min", 30 * 60_000L to "30 min", 3_600_000L to "1 hour").forEach { (ms, label) ->
+                        ChoiceChip(label = label, selected = chosenMs == ms, onClick = { setFrom(ms) })
+                    }
+                }
+                Text("Pictures after this one move along. The last picture always stays until the audio ends.", style = SwiftType.Caption, color = Dim)
+            }
+        },
+        confirmButton = {
+            PrimaryButton(text = "Set", onClick = { onSet(chosenMs.coerceAtLeast(EditorUiState.MIN_PICTURE_MS)) }, enabled = chosenMs >= 1000L)
+        },
+        dismissButton = { QuietButton(text = "Cancel", onClick = onDismiss) }
+    )
+}
+
+private const val TRIM_VIDEO = "video"
+
+/**
+ * The preview player. Constant-bitrate seeking lets it start an MP3 part from the middle (after a
+ * cut or trim); without it, MP3s that have no seek table can't be clipped.
+ */
+@androidx.annotation.OptIn(UnstableApi::class)
+private fun buildPreviewPlayer(context: Context): ExoPlayer =
+    ExoPlayer.Builder(context)
+        .setMediaSourceFactory(
+            DefaultMediaSourceFactory(context, DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true))
+        )
+        .build()
+
+/** The audio part playing at [ms] on the timeline, and how far into that part it is. */
+private fun playerPositionFor(state: EditorUiState, ms: Long): Pair<Int, Long> {
+    val spans = state.audioSpans
+    if (spans.isEmpty()) return 0 to 0L
+    val i = spans.indexOfLast { it.startMs <= ms }.coerceAtLeast(0)
+    return i to (ms - spans[i].startMs).coerceIn(0L, spans[i].lengthMs)
 }
 
 /** Rows of a list inside a sheet, on Night so they stand apart from the Dusk sheet. */
