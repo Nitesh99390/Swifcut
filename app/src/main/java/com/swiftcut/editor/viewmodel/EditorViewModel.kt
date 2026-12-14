@@ -1,23 +1,21 @@
 package com.swiftcut.editor.viewmodel
 
 import android.app.Application
-import android.content.Intent
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.swiftcut.editor.data.ExportsRepository
 import com.swiftcut.editor.data.ProjectRepository
 import com.swiftcut.editor.data.SettingsRepository
 import com.swiftcut.editor.ui.components.formatTimecode
-import com.swiftcut.editor.engine.FastRenderEngine
 import com.swiftcut.editor.model.*
-import com.swiftcut.editor.service.ExportForegroundService
-import kotlinx.coroutines.CancellationException
+import com.swiftcut.editor.service.ExportController
+import com.swiftcut.editor.service.ExportTask
+import com.swiftcut.editor.service.ExportTasks
+import com.swiftcut.editor.service.toExportState
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -36,7 +34,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val bgmClip: BgmClip?
     )
 
-    private val renderEngine = FastRenderEngine(application)
     private val projectRepo = ProjectRepository(application)
     private val exportsRepo = ExportsRepository(application)
     private val settingsRepo = SettingsRepository(application)
@@ -44,8 +41,26 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private val _uiState = MutableStateFlow(EditorUiState(savedTemplates = projectRepo.loadTemplates()))
     val uiState: StateFlow<EditorUiState> = _uiState.asStateFlow()
 
+    /** Set when the running export is a Batch Queue, so the queue is cleared once it succeeds. */
+    private var clearBatchAfterExport = false
+
     init {
         refreshRecentExports()
+        // Exports run in ExportForegroundService and can outlive this ViewModel; mirror their state here.
+        viewModelScope.launch {
+            var previous: ExportState? = null
+            ExportController.state.collect { exportState ->
+                _uiState.update { it.copy(exportState = exportState) }
+                if (previous is ExportState.Running && exportState !is ExportState.Running) {
+                    refreshRecentExports()
+                    if (exportState is ExportState.Success && clearBatchAfterExport) {
+                        _uiState.update { it.copy(batchQueue = emptyList()) }
+                    }
+                    clearBatchAfterExport = false
+                }
+                previous = exportState
+            }
+        }
         viewModelScope.launch {
             val (res, cont) = settingsRepo.loadDefaults()
             _uiState.update {
@@ -56,8 +71,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     private val undoStack = ArrayDeque<UndoSnapshot>()
     private val redoStack = ArrayDeque<UndoSnapshot>()
-    private var exportJob: Job? = null
-    private var lastNotifUpdateMs: Long = 0L
 
     private fun pushUndoSnapshot() {
         val s = _uiState.value
@@ -189,72 +202,21 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun startMergedChaptersExport() {
-        val state = _uiState.value
-        if (state.exportState is ExportState.Running) return
-        exportJob = viewModelScope.launch {
-            try {
-                _uiState.update { it.copy(exportState = ExportState.Running("Joining chapters...", 0, "", "Merging ${state.chapterQueue.size} chapters")) }
-                startForegroundServiceSafe("Merging ${state.chapterQueue.size} chapters...", 0)
-                val outcome = renderEngine.exportMergedChapters(
-                    visual = state.visualClip,
-                    chapters = state.chapterQueue,
-                    bgm = state.bgmClip,
-                    stickers = state.stickers,
-                    textLayers = state.textLayers,
-                    settings = state.exportSettings,
-                    onProgress = { stage, pct, speed ->
-                        _uiState.update { it.copy(exportState = ExportState.Running(stage, pct, speed, "Chapters Merge (${state.chapterQueue.size})")) }
-                        val now = System.currentTimeMillis()
-                        if (now - lastNotifUpdateMs >= 500L) {
-                            lastNotifUpdateMs = now
-                            ExportForegroundService.updateProgressNotification(getApplication(), stage, pct)
-                        }
-                    }
-                )
-                stopForegroundServiceSafe()
-                refreshRecentExports()
-                _uiState.update {
-                    when (outcome) {
-                        is FastRenderEngine.RenderOutcome.Success ->
-                            it.copy(exportState = ExportState.Success(outcome.outputPath, outcome.contentUri, outcome.elapsedSec))
-                        is FastRenderEngine.RenderOutcome.Failure ->
-                            it.copy(exportState = ExportState.Error(outcome.reason))
-                        FastRenderEngine.RenderOutcome.Cancelled ->
-                            it.copy(exportState = ExportState.Idle)
-                    }
-                }
-            } catch (ce: CancellationException) {
-                stopForegroundServiceSafe()
-                _uiState.update { it.copy(exportState = ExportState.Idle) }
-                throw ce
-            } catch (t: Throwable) {
-                stopForegroundServiceSafe()
-                _uiState.update { it.copy(exportState = ExportState.Error("Merge error: ${t.javaClass.simpleName}: ${t.message}")) }
-            }
-        }
+        launchExport(ExportTasks.mergedChapters(_uiState.value))
     }
 
     fun exportThumbnailSnapshot() {
         val state = _uiState.value
         if (state.exportState is ExportState.Running) return
         viewModelScope.launch {
-            _uiState.update { it.copy(exportState = ExportState.Running("Rendering HD Thumbnail...", 50)) }
-            val outcome = renderEngine.exportThumbnail(
+            ExportController.showResult(ExportState.Running("Rendering HD Thumbnail...", 50))
+            val outcome = ExportController.engine(getApplication()).exportThumbnail(
                 visual = state.visualClip,
                 stickers = state.stickers,
                 textLayers = state.textLayers,
                 settings = state.exportSettings
             )
-            _uiState.update {
-                when (outcome) {
-                    is FastRenderEngine.RenderOutcome.Success ->
-                        it.copy(exportState = ExportState.Success(outcome.outputPath, outcome.contentUri, outcome.elapsedSec, isImage = true))
-                    is FastRenderEngine.RenderOutcome.Failure ->
-                        it.copy(exportState = ExportState.Error(outcome.reason))
-                    FastRenderEngine.RenderOutcome.Cancelled ->
-                        it.copy(exportState = ExportState.Idle)
-                }
-            }
+            ExportController.showResult(outcome.toExportState(isImage = true))
         }
     }
 
@@ -353,104 +315,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val state = _uiState.value
         if (state.exportState is ExportState.Running) return
         if (state.visualClip == null) {
-            _uiState.update { it.copy(exportState = ExportState.Error("Select a cover Image or Loop Video first for Batch Export.")) }
+            ExportController.showResult(ExportState.Error("Select a cover Image or Loop Video first for Batch Export."))
             return
         }
         if (state.batchQueue.isEmpty()) {
-            _uiState.update { it.copy(exportState = ExportState.Error("Add at least 1 audio file to the Batch Queue.")) }
+            ExportController.showResult(ExportState.Error("Add at least 1 audio file to the Batch Queue."))
             return
         }
-
-        exportJob = viewModelScope.launch {
-            val batchStart = System.currentTimeMillis()
-            val total = state.batchQueue.size
-            var successCount = 0
-            var lastUri: Uri? = null
-
-            try {
-                startForegroundServiceSafe("Batch Queue (1/$total)...", 0)
-                for ((idx, item) in state.batchQueue.withIndex()) {
-                    val epNum = idx + 1
-                    val batchLabel = "Episode $epNum / $total • ${item.displayName}"
-                    val epAudio = AudioClip(
-                        uri = item.uri,
-                        displayName = item.displayName,
-                        mimeType = item.mimeType,
-                        durationMs = item.durationMs,
-                        trimStartMs = 0L,
-                        trimEndMs = item.durationMs,
-                        volume = state.audioClip?.volume ?: 1.0f,
-                        fadeInSec = state.audioClip?.fadeInSec ?: 0,
-                        fadeOutSec = state.audioClip?.fadeOutSec ?: 0
-                    )
-                    val epSettings = state.exportSettings.copy(
-                        outputFileName = item.displayName.substringBeforeLast('.').ifBlank { "SwiftCut_Ep_$epNum" }
-                    )
-
-                    val outcome = renderEngine.exportProject(
-                        visual = state.visualClip,
-                        audio = epAudio,
-                        bgm = state.bgmClip,
-                        stickers = state.stickers,
-                        textLayers = state.textLayers,
-                        settings = epSettings,
-                        onProgress = { stage, pct, speed ->
-                            val overallPct = (((idx * 100) + pct) / total).coerceIn(0, 99)
-                            _uiState.update {
-                                it.copy(exportState = ExportState.Running(stage, overallPct, speed, batchLabel))
-                            }
-                            val now = System.currentTimeMillis()
-                            if (now - lastNotifUpdateMs >= 500L) {
-                                lastNotifUpdateMs = now
-                                ExportForegroundService.updateProgressNotification(getApplication(), batchLabel, overallPct)
-                            }
-                        }
-                    )
-
-                    when (outcome) {
-                        is FastRenderEngine.RenderOutcome.Success -> {
-                            successCount++
-                            lastUri = outcome.contentUri
-                        }
-                        is FastRenderEngine.RenderOutcome.Cancelled -> {
-                            stopForegroundServiceSafe()
-                            _uiState.update { it.copy(exportState = ExportState.Idle) }
-                            return@launch
-                        }
-                        is FastRenderEngine.RenderOutcome.Failure -> {
-                            stopForegroundServiceSafe()
-                            _uiState.update {
-                                it.copy(exportState = ExportState.Error("Failed on Episode $epNum (${item.displayName}): ${outcome.reason}"))
-                            }
-                            return@launch
-                        }
-                    }
-                }
-
-                stopForegroundServiceSafe()
-                refreshRecentExports()
-                val elapsed = (System.currentTimeMillis() - batchStart) / 1000.0
-                _uiState.update {
-                    it.copy(
-                        batchQueue = emptyList(),
-                        exportState = ExportState.Success(
-                            outputPath = "$successCount/$total videos saved to Movies/SwiftCut/",
-                            contentUri = lastUri,
-                            elapsedSeconds = elapsed
-                        )
-                    )
-                }
-            } catch (ce: CancellationException) {
-                stopForegroundServiceSafe()
-                _uiState.update { it.copy(exportState = ExportState.Idle) }
-                throw ce
-            } catch (t: Throwable) {
-                stopForegroundServiceSafe()
-                _uiState.update {
-                    it.copy(exportState = ExportState.Error("Batch error: ${t.javaClass.simpleName}: ${t.message}"))
-                }
-            }
-        }
+        launchExport(ExportTasks.batch(state), clearBatchOnSuccess = true)
     }
 
     fun selectBgmAudio(uri: Uri) {
@@ -755,87 +627,30 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun startExport() {
-        val state = _uiState.value
-        if (state.exportState is ExportState.Running) return
+        launchExport(ExportTasks.single(_uiState.value))
+    }
 
-        exportJob = viewModelScope.launch {
-            try {
-                _uiState.update { it.copy(exportState = ExportState.Running("Starting fast export...", 0)) }
-                startForegroundServiceSafe("Starting fast export...", 0)
-
-                val outcome = renderEngine.exportProject(
-                    visual = state.visualClip,
-                    audio = state.audioClip,
-                    bgm = state.bgmClip,
-                    stickers = state.stickers,
-                    textLayers = state.textLayers,
-                    settings = state.exportSettings,
-                    onProgress = { stage, pct, speed ->
-                        _uiState.update { it.copy(exportState = ExportState.Running(stage, pct, speed)) }
-                        val now = System.currentTimeMillis()
-                        if (now - lastNotifUpdateMs >= 500L || pct >= 97) {
-                            lastNotifUpdateMs = now
-                            ExportForegroundService.updateProgressNotification(getApplication(), stage, pct)
-                        }
-                    }
-                )
-
-                stopForegroundServiceSafe()
-                refreshRecentExports()
-
-                _uiState.update {
-                    when (outcome) {
-                        is FastRenderEngine.RenderOutcome.Success ->
-                            it.copy(exportState = ExportState.Success(outcome.outputPath, outcome.contentUri, outcome.elapsedSec))
-                        is FastRenderEngine.RenderOutcome.Failure ->
-                            it.copy(exportState = ExportState.Error(outcome.reason))
-                        FastRenderEngine.RenderOutcome.Cancelled ->
-                            it.copy(exportState = ExportState.Idle)
-                    }
-                }
-            } catch (ce: CancellationException) {
-                stopForegroundServiceSafe()
-                _uiState.update { it.copy(exportState = ExportState.Idle) }
-                throw ce
-            } catch (t: Throwable) {
-                stopForegroundServiceSafe()
-                _uiState.update {
-                    it.copy(exportState = ExportState.Error("Export error: ${t.javaClass.simpleName}: ${t.message}"))
-                }
-            }
+    /** Hands [task] to the export service, which keeps running if the app is closed. */
+    private fun launchExport(task: ExportTask, clearBatchOnSuccess: Boolean = false) {
+        when (ExportController.start(getApplication(), task)) {
+            // The task only finishes after the service picks it up, so setting this now is in time.
+            ExportController.StartResult.STARTED -> clearBatchAfterExport = clearBatchOnSuccess
+            ExportController.StartResult.BUSY ->
+                _uiState.update { it.copy(statusToast = "An export is still running or stopping. Try again in a moment.") }
+            // The controller has already put the error on screen.
+            ExportController.StartResult.FAILED -> Unit
         }
     }
 
     fun cancelExport() {
-        runCatching { renderEngine.cancelAll() }
-        exportJob?.cancel()
-        stopForegroundServiceSafe()
-        _uiState.update { it.copy(exportState = ExportState.Idle) }
+        ExportController.cancel()
     }
 
     fun dismissExportResult() {
-        _uiState.update { it.copy(exportState = ExportState.Idle) }
+        ExportController.dismissResult()
     }
 
     private fun snapToCenter(v: Float): Float = if (abs(v - 0.5f) < 0.025f) 0.5f else v
-
-    private fun startForegroundServiceSafe(stage: String, progress: Int) {
-        runCatching {
-            val app = getApplication<Application>()
-            val intent = Intent(app, ExportForegroundService::class.java).apply {
-                putExtra(ExportForegroundService.EXTRA_STAGE, stage)
-                putExtra(ExportForegroundService.EXTRA_PROGRESS, progress)
-            }
-            ContextCompat.startForegroundService(app, intent)
-        }
-    }
-
-    private fun stopForegroundServiceSafe() {
-        runCatching {
-            val app = getApplication<Application>()
-            app.stopService(Intent(app, ExportForegroundService::class.java))
-        }
-    }
 
     private suspend fun probeDurationMs(uri: Uri): Long = withContext(Dispatchers.IO) {
         val retriever = MediaMetadataRetriever()
